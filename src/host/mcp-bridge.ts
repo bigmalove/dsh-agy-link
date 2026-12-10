@@ -13,6 +13,7 @@ import { readJsonBody } from './read-json-body.ts'
 import { AGY_MCP_SAFE_TOKEN_BUDGET, prepareMcpTools } from './mcp-schema.ts'
 import { resolveStepSchemas } from './mcp-ptc.ts'
 import { executeBridgeToolCall } from './mcp-bridge-dispatch.ts'
+import { HOST_HANDOFF_RECEIPT, type HostHandoffRequest } from './mcp-bridge-handoff.ts'
 import { agyConfigHome, agyMcpConfigPath, applySchemaDoctor, BRIDGE_SERVER_KEY, invalidateToolStateCaches, makeRegistryRestore, mcpRegistryTargets, mcpServerKey, sanitizeShimPath, syncStandaloneSchemaDoctor, writePrivateMcpFile } from './mcp-registry.ts'
 export { agyConfigHome, agyMcpConfigPath, mcpRegistryTargets, mcpServerKey } from './mcp-registry.ts'
 import { pruneBridgeEntries, pruneDeadBridgeEntries } from './mcp-registry-prune.ts'
@@ -107,6 +108,8 @@ export function startMcpBridge(opts: {
   userQuestions?: () => UserQuestionsServiceLike | undefined
   askQuestionBridge?: () => boolean
   onInteractiveWait?: (sessionId: string, active: boolean) => void
+  /** Intercept host-handoff tools (e.g. `submit_story`) and emit them natively into DSH's agent loop. */
+  onHostHandoff?: (req: HostHandoffRequest) => boolean
   log?: (msg: string) => void
   /** Max buffered request-body bytes (tests use a small value). */
   maxBodyBytes?: number
@@ -282,6 +285,17 @@ export function startMcpBridge(opts: {
             }
             return
           }
+          if (step?.handoffTools?.has(dshName) && opts.onHostHandoff) {
+            const agentSessionId = (step.agent as { session?: { id?: unknown } } | undefined)?.session?.id
+            const sessionId = typeof agentSessionId === 'string' && agentSessionId !== ''
+              ? agentSessionId
+              : String(req.headers['x-dsh-session'] ?? '')
+            if (opts.onHostHandoff({ sessionId, dshName, callId, args: parsed.arguments ?? {} })) {
+              audit('handoff -> dsh')
+              sendJson(res, 200, { ok: true, text: HOST_HANDOFF_RECEIPT })
+              return
+            }
+          }
           const out = await executeBridgeToolCall({
             svc,
             dshName,
@@ -378,6 +392,10 @@ export interface BridgeRegistryState {
   bridge: McpBridge | null
   /** In-flight startup readiness gate (leak-free Set of waiters). */
   ready?: BridgeReadyGate | null
+  /** True when the loopback bridge was started on-demand (no global mcp_config.json writes). */
+  onDemand?: boolean
+  /** Start the loopback bridge on-demand for a host-tool-protocol step without touching disk registries. */
+  ensureOnDemand?: (signal?: AbortSignal) => Promise<void>
   restores: Array<() => void>
   doctorRestores?: Array<() => void>
   /** Optional host logger (schema-doctor wrap decisions are worth a line). */
@@ -428,6 +446,7 @@ export async function teardownBridgeState(state: BridgeRegistryState): Promise<v
   for (const undo of state.restores) undo()
   const bridge = state.bridge
   state.bridge = null
+  state.onDemand = false
   state.ready?.settle()
   state.ready = null
   state.restores = []

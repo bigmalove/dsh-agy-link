@@ -26,7 +26,8 @@ import { agyNotInstalledMessage } from './provider/call-context.ts'
 import { sweepDir } from './host/media.ts'
 import { sweepMediaCache } from './host/media-transcode.ts'
 import { stateDir } from './common/config.ts'
-import { createBridgeReadyGate, mcpRegistryTargets, pruneBridgeRegistryTargets, registerBridgeMcpConfig, sanitizeShimPath, startMcpBridge, syncStandaloneSchemaDoctor, teardownBridgeState, type ToolsServiceLike } from './host/mcp-bridge.ts'
+import { teardownBridgeState } from './host/mcp-bridge.ts'
+import { mountMcpBridgeLifecycle } from './host/bridge-lifecycle.ts'
 import { observeBridgeAssemblies } from './host/bridge-steps.ts'
 import type { GoalServiceLike } from './host/commands/shared.ts'
 import { runBootHygiene } from './host/boot-hygiene.ts'
@@ -39,7 +40,7 @@ import { createQuotaPoller } from './host/quota-poller.ts'
 import { registerRoutes, type WebServerLike } from './transport/http/router.ts'
 import { stopAgyReaper } from './runtime/agy/reaper.ts'
 import { handleRoutingConfigChange } from './host/routing-sync.ts'
-import { mcpBridgeUserQuestionsOpts, mountAskQuestionBridge } from './host/ask-bridge-mount.ts'
+import { mountAskQuestionBridge } from './host/ask-bridge-mount.ts'
 
 export const name = 'dsh-agy-link'
 // webServer and tools are optional: the plugin loads headless too.
@@ -53,7 +54,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     sessionsSvc, sessionAuto, mediaDir, bridgeState, webServerPort,
   } = services
 
-  observeBridgeAssemblies(ctx, services.bridgeSteps, () => bridgeState.bridge !== null || (getConfig().mcpBridge && getConfig().enabled))
+  observeBridgeAssemblies(ctx, services.bridgeSteps, () => getConfig().enabled)
 
   // Boot-time pool/store hygiene: stale staging logs, keychains, credential slot.
   runBootHygiene(services)
@@ -496,9 +497,6 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     return () => clearInterval(timer)
   })
 
-  // Bridge restore hooks live in services.bridgeState (created in services.ts).
-  let bridgeDisposed = false
-  let bridgeStarting = false
   const bridgeScriptPath = fileURLToPath(new URL('./bridge.mjs', import.meta.url))
   const accountDirs = () => pool.getAccounts().flatMap((acc) => (acc.dir ? [acc.dir] : []))
   const resolveSessionAgent = (id: string) => resolveAgentsSvc()?.get(id)
@@ -506,72 +504,11 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     bridgeScript: bridgeScriptPath, askState: services.askBridgeState, getConfig, accountDirs,
     resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id), log,
   })
-  /** Every agy registry file this plugin writes to, for the current config. */
-  const registryTargets = (cfg: ReturnType<typeof getConfig>): string[] =>
-    mcpRegistryTargets(cfg, accountDirs(), isolatedHomeEnv, process.cwd())
-  const syncMcpBridge = (): void => {
-    const cfg = getConfig()
-    const targets = cfg.enabled ? registryTargets(cfg) : []
-    pruneBridgeRegistryTargets(targets, log)
-    const want = cfg.mcpBridge && cfg.enabled
-    const bridgeScript = bridgeScriptPath
-    const applyStandaloneDoctor = () => {
-      const cur = getConfig()
-      const curWant = cur.mcpBridge && cur.enabled
-      syncStandaloneSchemaDoctor(bridgeState, !curWant && cur.enabled ? registryTargets(cur) : [], {
-        enabled: cur.enabled && cur.mcpSchemaDoctor && !curWant,
-        shimScript: sanitizeShimPath(bridgeScript),
-        nodeBin: process.execPath,
-        isElectron: process.versions.electron !== undefined,
-        log,
-      })
-    }
-    if (!want && bridgeState.bridge !== null) {
-      void teardownBridgeState(bridgeState).then(() => { if (!bridgeDisposed) applyStandaloneDoctor() })
-    } else {
-      applyStandaloneDoctor()
-    }
-    if (want && bridgeState.bridge === null && !bridgeStarting) {
-      bridgeStarting = true
-      const gate = createBridgeReadyGate()
-      bridgeState.ready = gate
-      void (async () => {
-        try {
-          const toolsSvc = ctx.get('tools') as ToolsServiceLike | undefined
-          const bridge = await startMcpBridge({
-            bridgeScript,
-            tools: () => (ctx.get('tools') as ToolsServiceLike | undefined),
-            allowlist: () => getConfig().mcpToolAllowlist,
-            scope: () => getConfig().mcpBridgeScope,
-            alwaysLoadMaxBytes: () => getConfig().mcpAlwaysLoadMaxBytes,
-            resolveStep: token => services.bridgeSteps.resolve(token),
-            ...mcpBridgeUserQuestionsOpts(ctx, { getConfig, resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id) }),
-            log,
-          })
-          // Skip publishing after disposal.
-          const current = getConfig()
-          if (bridgeDisposed || !current.enabled || !current.mcpBridge) {
-            await bridge.close()
-            return
-          }
-          bridgeState.bridge = bridge
-          // agy 1.4+ only loads the global registry by default (#55).
-          const uniqueTargets = registryTargets(current)
-          for (const file of uniqueTargets) registerBridgeMcpConfig(bridgeState, file, current.mcpSchemaDoctor)
-          log('mcp bridge ready at ' + bridge.url + ' (registries: ' + uniqueTargets.join(', ') + ')' + (toolsSvc ? '' : ' (tools service not yet available)'))
-        } catch (e) {
-          await teardownBridgeState(bridgeState)
-          log('mcp bridge failed to start: ' + String(e))
-        } finally {
-          bridgeStarting = false
-          gate.settle()
-          if (bridgeState.ready === gate) bridgeState.ready = null
-        }
-      })()
-    } else if (want && bridgeState.bridge !== null) {
-      for (const file of targets) registerBridgeMcpConfig(bridgeState, file, cfg.mcpSchemaDoctor)
-    }
-  }
+  const mcpBridgeLifecycle = mountMcpBridgeLifecycle(ctx, {
+    bridgeScript: bridgeScriptPath, bridgeState, bridgeSteps: services.bridgeSteps, getConfig, accountDirs,
+    resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id), log,
+  })
+  const syncMcpBridge = (): void => mcpBridgeLifecycle.sync()
   syncMcpBridge()
 
   ctx.effect(() => {
@@ -579,7 +516,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
       // Flip BEFORE tearing down ACP/tools so any trailing tool event flushed
       // by disposal cannot emit a doomed `agy_tool` call (`UNKNOWN_TOOL`).
       pluginDisposing = true
-      bridgeDisposed = true
+      mcpBridgeLifecycle.dispose()
       services.backgroundWakeup.dispose()
       services.quotaRefresher?.dispose()
       services.translationWorkers?.dispose()

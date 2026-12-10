@@ -72,4 +72,11 @@ export type AgyEvent =
       usage: RawUsage
       raw: unknown
     }
+  | {
+      kind: 'host-handoff'
+      callId: string
+      toolName: string
+      arguments: string
+      conversationId?: string
+    }
   | { kind: 'garbage'; line: string }

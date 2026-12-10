@@ -1,4 +1,5 @@
 import type { BridgeLease } from '../common/protocol.ts'
+import { resolveHostHandoffTools } from '../common/host-tool-handoff.ts'
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -33,6 +34,8 @@ interface AssemblyStep {
 }
 export interface BridgeStep extends AssemblyStep {
   schemas: StepSchemas
+  /** Tool names that must be handed back to DSH's agent loop instead of executed out-of-band. */
+  handoffTools?: ReadonlySet<string>
   /** Re-enter the host driver's initiator scope for this validated live step. */
   runInInitiator?: <T>(fn: () => T) => T
 }
@@ -157,7 +160,7 @@ export class BridgeSteps {
 
   enter(
     agent: object | undefined,
-    options: Pick<GenerateOptions, 'tools' | 'signal'> & { sessionId?: string; purpose?: string },
+    options: Pick<GenerateOptions, 'tools' | 'signal'> & { sessionId?: string; purpose?: string; toolChoice?: unknown; hostHandoffTools?: readonly string[] },
     runInInitiator?: <T>(fn: () => T) => T,
     onChange?: () => void,
   ) {
@@ -179,9 +182,11 @@ export class BridgeSteps {
     }
     const stop = new AbortController()
     const signal = AbortSignal.any([assembly.signal, stop.signal])
+    const handoffTools = resolveHostHandoffTools(options)
     const step: BridgeStep & { stop: AbortController } = {
       ...assembly,
       schemas: options.tools ?? [],
+      ...(handoffTools.size > 0 ? { handoffTools } : {}),
       signal,
       stop,
       ...(runInInitiator

@@ -1,19 +1,6 @@
-// EventMapper: normalized agy events -> DSH StreamChunk protocol (spec
-// section 3.3). Contract obligations honored here: usage precedes finish
-// and nothing follows it; one content block open at a time; repeated step
-// updates grow text by suffix-delta so both snapshot and delta payload
-// styles stream correctly.
-//
-// v0.3 native tool mirroring: a COMPLETED agy tool step cuts the span —
-// the mapper emits a tool-call block addressed to the registered agy_tool
-// mirror and finishes with reason "tool-calls". DSH's agent loop then
-// dispatches the mirror, records real tool/call + tool/result session
-// events, and renders the activity with its native tool-card UI. The
-// mirror returns instantly with the output agy already recorded, and the
-// adapter's next span (a new stream() call) resumes from the message-
-// derived cursor. Text/reasoning streaming and the result envelope behave
-// as before; thinking-only turns stay token-annotated because agy print
-// mode never streams the thoughts themselves.
+// EventMapper: normalized agy events -> DSH StreamChunk protocol (spec 3.3).
+// Mirrors completed agy tool steps via `agy_tool`, and forwards host-handoff
+// calls directly as native DSH `tool-call` blocks.
 import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { isAgyFailureBanner, isAgyQuotaBannerLine, isNonConsumableResultError, type AgyEvent, type RawUsage } from '../../common/types.ts'
 import { type CompactionNotice, renderCompactionMarker } from '../../common/compaction.ts'
@@ -23,6 +10,7 @@ import { composeThinkingText } from './thoughts.ts'
 import { splitPendingEmbedFragment, splitPendingMarkdownLink, splitPendingWarn, stripQuotaBannerLines, suffixDelta } from './text.ts'
 import { formatAssistantText } from './text-format.ts'
 import { buildToolCallBlock } from './tool-block.ts'
+import { buildHostHandoffChunks } from './host-handoff-block.ts'
 import { usageFromRaw } from './usage.ts'
 import type { ToolCallState } from './tool-calls.ts'
 import { formatRunningToolFallback } from './running-tool-fallback.ts'
@@ -277,6 +265,12 @@ export class EventMapper {
     if (ev.kind === 'garbage') return
     yield* this.emitCompactionNoticeIfPending()
     yield* this.flushBannerOnlyThoughts()
+    if (ev.kind === 'host-handoff') {
+      yield* this.flushPendingEmbed()
+      const close = this.closeOpen(); if (close) yield close
+      const out = buildHostHandoffChunks({ callId: ev.callId, toolName: ev.toolName, argumentsJson: ev.arguments, ...(ev.conversationId !== undefined ? { conversationId: ev.conversationId } : {}), blockIdx: this.blockIdx, toolCallStates: this.toolCallStates, finalUsage: () => (this.opts.usage?.consumeSpanUsage ? this.opts.usage.consumeSpanUsage() : this.opts.usage?.finalUsage({})) })
+      yield* out.chunks; this.blockIdx = out.nextBlockIdx; this.finished = true; return
+    }
     if (ev.kind === 'step') {
       if (ev.usage) this.opts.usage?.noteStepUsage(ev.usage, ev.stepKey)
       if (ev.stepKind === 'text') {

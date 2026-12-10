@@ -2,6 +2,7 @@
 // image-ref collection, UTF-8 budget arithmetic and the ADR-7 history digest.
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { AGY_LINK_NOTICE_KIND } from '../common/agy-link-source.ts'
+import { extractStoryToolCallText } from '../common/host-tool-handoff.ts'
 import { PROVIDER_ID } from '../common/types.ts'
 import { isMirrorToolNotFoundText, MIRROR_TOOL_RELOAD_NOTICE } from '../common/mirror-error.ts'
 import { stripNulBytes } from '../host/runner.ts'
@@ -20,6 +21,7 @@ export type UnknownBlock = {
   mediaType?: unknown
   mimeType?: unknown
   name?: unknown
+  arguments?: unknown
   path?: unknown
   bytes?: unknown
   data?: unknown
@@ -70,6 +72,10 @@ export function textOf(m: Message): string {
       if (b === undefined) continue
       if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text)
       else if (b.type === 'tool-result' && Array.isArray(b.content)) walk(b.content)
+      else if (b.type === 'tool-call') {
+        const storyText = extractStoryToolCallText(b)
+        if (storyText !== '') parts.push(storyText)
+      }
     }
   }
   walk(m.content as readonly unknown[] | undefined)

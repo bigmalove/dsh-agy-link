@@ -325,7 +325,7 @@ function classifyRun(input: {
   const failureBanner = errorResponseFailureBanner ?? trailingAgyFailureBanner(rec) ?? undefined
   const liveQuota = quotaFailover !== null
   const consumable =
-    !liveQuota && r !== null && (r.ok || r.response !== '') && !zeroUsageTos && !errorResponseTos && !errorResponseHardQuota && failureBanner === undefined
+    !liveQuota && (rec.hasHostHandoff || (r !== null && (r.ok || r.response !== '') && !zeroUsageTos && !errorResponseTos && !errorResponseHardQuota && failureBanner === undefined))
   const runLogText = readAgyRunLogText(runLogHome, runLogsBefore)
   const logQuotaHint =
     !consumable && !liveQuota

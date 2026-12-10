@@ -196,7 +196,7 @@ function writeSuccessBinding(input: FinalizeInput): void {
   // conversation change starts from zero, because the old mark says nothing
   // about the new one.
   const watermarkBaseline = input.binding === undefined || input.binding.conversationId === finalId ? prevCount : 0
-  const confirmed = input.rec.getResultEvent()?.ok && !input.outcome.idleGraceTerminated
+  const confirmed = (input.rec.getResultEvent()?.ok || input.rec.hasHostHandoff) && !input.outcome.idleGraceTerminated
   const inputTokens = confirmed ? resolveInputTokens(input, previous) : previous?.lastInputTokens
   const oldTokens = previous?.lastInputTokens ?? 0
   const compacted = oldTokens >= 40_000 && inputTokens !== undefined && inputTokens < oldTokens * 0.55

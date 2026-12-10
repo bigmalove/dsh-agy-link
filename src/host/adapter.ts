@@ -1,7 +1,6 @@
-// AgyAdapter — turns one DSH model call into an agy process/ACP session,
-// maps its event stream onto StreamChunks, and binds DSH sessions to agy
-// conversations for multi-turn continuity (spec §3, ADR-4/ADR-7).
+// AgyAdapter: DSH model call -> agy CLI/ACP session -> StreamChunks (ADR-4/7).
 import { diagnoseBridge, type BridgeDiagnostic } from '../common/bridge-tools.ts'
+import { needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { homedir } from 'node:os'
 import { LlmAdapter, LlmError, type GenerateOptions, type LlmModelInfo, type LlmProviderInfo, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { withBridgeStep } from './bridge-steps.ts'
@@ -37,7 +36,6 @@ import { detectSystemProxy } from './wincred.ts'
 import { classifyPlanToolContinuation, isGoalToolContinuation, isPlanMode, resolveGoalContext } from './dsh-goal.ts'
 import { classifyAskToolContinuation } from './dsh-ask.ts'
 import { resolveBridgeToolSupport } from './host-tools.ts'
-
 import type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export { parseEffortUnsupported, parseModelNotRecognized } from '../provider/effort-policy.ts'
@@ -212,12 +210,10 @@ export class AgyAdapter extends LlmAdapter {
     return buildAgyArgs(opts)
   }
 
-  /** Effort, model, and aux-quota self-healing wrapper around streamAttempt (issue #67, PR #100). */
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let effective = options as AgyGenerateOptions
-    if (this.deps.getConfig().mcpBridge && this.deps.waitForBridgeReady) {
-      await this.deps.waitForBridgeReady(effective.signal)
-    }
+    const wantHostTools = needsHostToolProtocol(effective)
+    if ((this.deps.getConfig().mcpBridge || wantHostTools) && this.deps.waitForBridgeReady) await this.deps.waitForBridgeReady(effective.signal, wantHostTools)
     if (effective.purpose === 'compaction' && effective.sessionId !== undefined && this.deps.sessionPendingModel) {
       const pending = this.deps.sessionPendingModel(String(effective.sessionId))
       if (pending && pending !== '' && pending !== effective.model) {
@@ -227,7 +223,7 @@ export class AgyAdapter extends LlmAdapter {
     yield* streamWithEffortRetry({
       streamAttempt: (opts, suppressEffort) => {
         const cfg = this.deps.getConfig()
-        return withBridgeStep(cfg.mcpBridge ? this.deps.enterBridgeStep?.(opts) : undefined,
+        return withBridgeStep((cfg.mcpBridge || needsHostToolProtocol(opts)) ? this.deps.enterBridgeStep?.(opts) : undefined,
           lease => this.streamAttempt(opts, cfg, suppressEffort, lease))
       },
       learnEffortUnsupported: (model) => this.learnEffortUnsupported(model),
@@ -248,7 +244,8 @@ export class AgyAdapter extends LlmAdapter {
     })
     const { bin, isReview, isTitle, isCompaction, isTranslate, isImage, isAux, isCustomAux } = ctx
     const { permissionMode, sessionKey, workspaceRoot, isCodeMode, hasToolSupport } = ctx
-    if (!isAux) this.bridgeDiagnostic = diagnoseBridge(cfg, options.tools, (key, msg, level) =>
+    const hostToolMode = needsHostToolProtocol(options, isAux)
+    if (!isAux) this.bridgeDiagnostic = hostToolMode ? null : diagnoseBridge(cfg, options.tools, (key, msg, level) =>
       logOnce(this.warnedKeys, key, () => this.deps.log?.(msg, level)))
     const policy = purposePolicy(ctx)
     const translateSession = ctx.translateSession
@@ -566,13 +563,14 @@ export class AgyAdapter extends LlmAdapter {
     }
     const attemptInput: AttemptInput = {
       bridgeRoute: lease?.bind(JSON.stringify([account?.id, permissionMode, options.agyTransport ?? cfg.transport, options.agySandbox ?? cfg.sandbox, options.agyAgent ?? cfg.agent, cfg.mcpBridgeScope, cfg.mcpToolAllowlist])),
+      ...(hostToolMode ? { forceAcpMcpBridge: true } : {}),
       askBridge: !isAux && cfg.askQuestionBridge ? (this.deps.getAskBridge?.() ?? null) : null,
       cfg, bin, permissionMode: agyPermissionMode, sessionKey, workspaceRoot, isAux,
       isBackgroundAux: isCompaction || isTitle || isReview || isCustomAux,
       account, prompt, model, activeModel, effort,
       addDirs: plan.addDirs, persistBinding, binding, messages,
       newlySentImageIds: plan.newlySentImageIds, systemWatermarks: plannedWatermarks(plan),
-      freshPromptPlan: cfg.forwardSystemPrompt ? () => planPrompt(true) : undefined,
+      freshPromptPlan: (cfg.forwardSystemPrompt || hostToolMode) ? () => planPrompt(true) : undefined,
       ...(plan.stagedImages.length > 0 ? { stagedImages: plan.stagedImages } : {}),
       sessionAccountKey, family,
       ...(selection.routeTier === undefined ? {} : { routeTier: selection.routeTier }),

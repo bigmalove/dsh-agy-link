@@ -1,4 +1,5 @@
 import { bridgeAllows, projectBridgeTools } from '../common/bridge-tools.ts'
+import { buildForcedToolChoiceHint, needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
 import { lastHistoryIndex } from './history-boundary.ts'
 // Prompt assembly (ADR-7): turn DSH messages into the single agy prompt for
@@ -169,13 +170,15 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     stagedImages.push(...staged.stagedImages)
   }
   const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
+  const toolChoiceHint = !isAux ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
   const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
-  const routing = bridgeHint + subagentHint
+  const routing = bridgeHint + toolChoiceHint + subagentHint
   // A host-declared auxiliary purpose (issue #262) gets its system slot only
   // when it explicitly supplied one: dsh-timeline's level-0 report forbids
   // tools and must not inherit the main prompt, while its level-1+ summaries
   // carry their JSON-schema/style instructions in `options.system`.
-  const forward = (cfg.forwardSystemPrompt && !isAux) || ctx.isReview || ctx.isTitle
+  const hostToolMode = needsHostToolProtocol(options, isAux)
+  const forward = ((cfg.forwardSystemPrompt || hostToolMode) && !isAux) || ctx.isReview || ctx.isTitle
     || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
   const bindingForDelta = persistBinding ? binding : undefined
   const delta = forward ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, bindingForDelta) : undefined

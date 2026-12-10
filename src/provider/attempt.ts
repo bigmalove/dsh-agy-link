@@ -156,6 +156,8 @@ export interface AttemptInput {
   systemWatermarks?: SystemWatermarks
   freshPromptPlan?: () => Promise<PromptPlan>
   bridgeRoute?: string
+  /** Inject the loopback MCP bridge into this ACP session even when global `mcpBridge` is false. */
+  forceAcpMcpBridge?: boolean
   askBridge?: { url: string; token: string } | null
   cfg: PluginConfig
   bin: string

@@ -66,4 +66,8 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
   agyQuotaModel?: string
   /** Accounts that must not serve this call (the caller is rotating a model-scoped bucket). */
   agyAvoidAccountIds?: readonly string[]
+  /** Optional host-injected tool choice constraint (`'any'`, `'required'`, or named tool object). */
+  toolChoice?: unknown
+  /** Host tool names that must be handed back to the DSH agent loop instead of executed out-of-band. */
+  hostHandoffTools?: readonly string[]
 }

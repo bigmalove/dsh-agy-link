@@ -25,7 +25,7 @@ import type { RunOutcome } from '../../host/runner.ts'
 import type { AttemptDeps, AttemptInput } from '../../provider/attempt.ts'
 import { classifyFailure } from '../../provider/failure.ts'
 import type { LiveQuotaFailoverState } from '../../provider/quota-failover.ts'
-import type { AcpPromptOutcome } from './settle.ts'
+import { buildAcpPromptOutcome, type AcpPromptOutcome } from './settle.ts'
 
 export interface PromptFailureInput {
   cfg: AttemptInput['cfg']
@@ -90,6 +90,14 @@ function joinUniqueErrParts(parts: readonly (string | undefined)[]): string {
 /** Turn one thrown prompt error into the attempt outcome the pool understands. */
 export function buildPromptFailure(opts: PromptFailureInput): AcpPromptOutcome {
   const { cfg, deps, input, rec, stderrText: errText, logText, quotaFailover: liveQf } = opts
+  // A host-handoff call already handed control back to DSH and then cancelled the
+  // trailing agy round cleanly; do not treat the expected cancel as an error.
+  if (rec.hasHostHandoff && !opts.quotaCancelled && liveQf === null) {
+    return buildAcpPromptOutcome(null, opts.startedAt, errText, opts.cooledInLiveFamilies, {
+      ...(opts.resolvedInTurn !== undefined ? { resolvedInTurn: opts.resolvedInTurn } : {}),
+      ...(opts.releaseHoldPin !== undefined ? { releaseHoldPin: opts.releaseHoldPin } : {}),
+    })
+  }
   const msg = opts.err instanceof Error ? opts.err.message : String(opts.err)
   const rawErrText = joinUniqueErrParts([msg, errText, liveQf?.rawErrorText])
   // A quota-triggered kill is not a timeout and not the user aborting: its

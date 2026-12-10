@@ -6,6 +6,7 @@
 // budget. The dependency points one way only — prompt.ts imports this module —
 // so the plan's dependency contract (`PromptPlanDeps`) lives here as well and
 // is re-exported from prompt.ts for its existing importers.
+import { createHash } from 'node:crypto'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
@@ -153,18 +154,62 @@ function detectCompaction(binding: SessionBinding, messages: readonly Message[])
     (binding.lastMessageCount <= 10 && messages.length < binding.lastMessageCount - 2)
 }
 
+function assistantTextsOf(messages: readonly Message[]): string[] {
+  const out: string[] = []
+  for (const m of messages) {
+    if (!m || m.role !== 'assistant') continue
+    const text = textOf(m).trim()
+    if (text !== '') out.push(text)
+  }
+  return out
+}
+
+function hashAssistantPrefix(texts: readonly string[], count: number): string {
+  return createHash('sha256').update(texts.slice(0, count).join('\u001e')).digest('hex').slice(0, 16)
+}
+
 /**
- * The watermarks a binding writer must persist for `detectCompaction` to work
- * on the next turn (issue #286).
+ * Detect in-place edits, swipes/regenerations, or rollbacks of earlier assistant
+ * replies so a stateful agy conversation does not retain stale pre-edit branches.
+ */
+function extractCompactedSummary(messages: readonly Message[]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg) continue
+    const m = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/i.exec(textOf(msg))
+    if (m && m[1]) return m[1].trim()
+  }
+  return undefined
+}
+
+function detectHistoryMutation(binding: SessionBinding, messages: readonly Message[]): boolean {
+  const prevCount = binding.lastAssistantCount
+  const prevHash = binding.lastAssistantPrefixHash
+  if (typeof prevCount !== 'number' || prevCount <= 0 || typeof prevHash !== 'string' || prevHash === '') return false
+  const current = assistantTextsOf(messages)
+  if (current.length === 0) return false
+  // Allow a single-message tail shrink so minor telemetry filtering never
+  // breaks the issue #273 high-water mark; multi-turn rollbacks and any
+  // in-place edit/swipe of an earlier assistant reply invalidate cleanly.
+  if (current.length < prevCount) return prevCount - current.length >= 2
+  return hashAssistantPrefix(current, prevCount) !== prevHash
+}
+
+/**
+ * The watermarks a binding writer must persist for `detectCompaction` and
+ * `detectHistoryMutation` to work on the next turn (issue #286).
  */
 export function bindingWatermarks(
   messages: readonly Message[],
   binding: SessionBinding | undefined,
-): Pick<SessionBinding, 'lastSurfaceChars' | 'lastCompactionKey'> {
+): Pick<SessionBinding, 'lastSurfaceChars' | 'lastCompactionKey' | 'lastAssistantCount' | 'lastAssistantPrefixHash'> {
   const surface = compactionSurface(messages)
+  const assistants = assistantTextsOf(messages)
   return {
     lastSurfaceChars: surface.chars,
     lastCompactionKey: surface.key ?? binding?.lastCompactionKey,
+    lastAssistantCount: assistants.length,
+    ...(assistants.length > 0 ? { lastAssistantPrefixHash: hashAssistantPrefix(assistants, assistants.length) } : {}),
   }
 }
 
@@ -265,17 +310,7 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
       ? binding.lastInputTokens
       : Math.round(binding.lastMessageCount * 750)
     const items = Math.max(1, binding.lastMessageCount - messages.length)
-    let extractedSummary: string | undefined = undefined
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      if (!msg) continue
-      const txt = textOf(msg)
-      const m = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/i.exec(txt)
-      if (m && m[1]) {
-        extractedSummary = m[1].trim()
-        break
-      }
-    }
+    const extractedSummary = extractCompactedSummary(messages)
     compactionNotice = {
       beforeTokens,
       afterTokens: 0,
@@ -297,6 +332,11 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
     } else if (sessionAccountKey !== '') {
       deps.store.delete(sessionAccountKey)
     }
+    binding = undefined
+  }
+  if (persistBinding && binding !== undefined && detectHistoryMutation(binding, messages)) {
+    if (sessionAccountKey !== '') deps.store.delete(sessionAccountKey)
+    if (bindingKey !== '' && bindingKey !== sessionAccountKey) deps.store.delete(bindingKey)
     binding = undefined
   }
   // No watermark update on a non-compaction shrink (issue #273): lowering it

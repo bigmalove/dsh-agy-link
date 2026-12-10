@@ -341,7 +341,7 @@ async function runAcpPrompt(opts: {
     recorder.rec.append(finalResEv)
     input.agyOnEvent?.(finalResEv)
     const textOnly = streamState.accumulatedText.trim()
-    if (!sawRealOutput) {
+    if (!sawRealOutput && !recorder.rec.hasHostHandoff) {
       if (danglingBanner !== null) failedBanner = danglingBanner
       throw new Error(buildEmptyAcpTurnMessage(roundStderr(), roundLog(), textOnly))
     }

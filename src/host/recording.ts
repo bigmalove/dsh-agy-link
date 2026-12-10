@@ -120,8 +120,10 @@ export class RunRecording {
    * the SAME conversation concurrently.
    */
   private abortRequested = false
+  private hostHandoff = false
   requestAbort: (() => void) | null = null
   get isAbortRequested(): boolean { return this.abortRequested }
+  get hasHostHandoff(): boolean { return this.hostHandoff }
   markAbortRequested(): void { this.abortRequested = true }
 
   constructor(runId: string = randomUUID(), private readonly now: () => number = Date.now) {
@@ -169,6 +171,12 @@ export class RunRecording {
     this.events.push(ev)
     const now = this.now()
     this.eventTimes.push(now)
+    if (ev.kind === 'host-handoff') {
+      this.hostHandoff = true
+      if (typeof ev.conversationId === 'string' && ev.conversationId !== '') {
+        this.resultConversationId = this.resultConversationId ?? ev.conversationId
+      }
+    }
     if (ev.kind === 'result') this.resultConversationId = ev.conversationId ?? null
     if (ev.kind === 'init' && typeof ev.conversationId === 'string' && ev.conversationId !== '') {
       // init can carry the conversation id before the result envelope; prefer

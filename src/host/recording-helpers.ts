@@ -17,6 +17,7 @@ export function isConsumableResult(ev: { ok: boolean; response: string; error?: 
 }
 
 export function isFinishableEvent(ev: AgyEvent, cutOnTool: boolean): boolean {
+  if (ev.kind === 'host-handoff') return true
   if (ev.kind === 'result' && isConsumableResult(ev)) return true
   return Boolean(
     cutOnTool

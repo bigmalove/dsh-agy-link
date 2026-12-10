@@ -281,7 +281,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
       }
       if (bridgeState.bridge !== null && acc.dir) {
         const cfg = getConfig()
-        if (cfg.mcpConfigScope === 'global' || cfg.mcpConfigScope === 'both') {
+        if (cfg.mcpBridge && (cfg.mcpConfigScope === 'global' || cfg.mcpConfigScope === 'both')) {
           registerBridgeMcpConfig(bridgeState, agyMcpConfigPath('', isolatedHomeEnv(acc.dir)), cfg.mcpSchemaDoctor)
         }
       }
@@ -402,9 +402,14 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
       // instead of firing before bind or during a held `agy_tool` replay cut.
       return enterHostStep(ctx, bridgeSteps, options, mcpServerKey(bridge.port), () => bridge.noteToolsChanged())
     },
-    waitForBridgeReady: async (signal) => {
+    waitForBridgeReady: async (signal, onDemand) => {
+      if (bridgeState.bridge !== null || signal?.aborted) return
+      if (onDemand && bridgeState.ensureOnDemand) {
+        await bridgeState.ensureOnDemand(signal)
+        return
+      }
       const gate = bridgeState.ready
-      if (bridgeState.bridge !== null || !gate || signal?.aborted) return
+      if (!gate) return
       const settled = await gate.wait(DEFAULT_BRIDGE_READY_TIMEOUT_MS, signal)
       if (!settled && !signal?.aborted && bridgeState.bridge === null) {
         log(`mcp bridge still starting after ${DEFAULT_BRIDGE_READY_TIMEOUT_MS}ms — proceeding without bridge scope`, 'warn')
@@ -449,7 +454,9 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     runAcp: (attemptDeps, attemptInput, slot) => {
       const bridge = bridgeState.bridge
       const route = attemptInput.bridgeRoute
-      const servers = attemptInput.cfg.mcpConfigScope === 'acp' && bridge && route && bridgeSteps.resolve(route)
+      const useAcpMcp = attemptInput.cfg.mcpConfigScope === 'acp'
+        || (!attemptInput.cfg.mcpBridge && attemptInput.forceAcpMcpBridge === true)
+      const servers = useAcpMcp && bridge && route && bridgeSteps.resolve(route)
         ? [acpMcpServer(bridge, route)] : undefined
       return runAcpAttempt(acpPool, {
         ...attemptDeps,

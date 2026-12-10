@@ -48,6 +48,10 @@ export interface SessionBinding {
   interrupted?: boolean
   /** Last measured per-call context input tokens for this session. */
   lastInputTokens?: number
+  /** Count of non-empty assistant replies synced at last bind (edit/swipe/rollback detection). */
+  lastAssistantCount?: number
+  /** Prefix SHA-256 hash (16 hex chars) of the synced assistant replies. */
+  lastAssistantPrefixHash?: string
   /** Original working directory where this agy conversation was opened (preserves prompt cache on resume). */
   cwd?: string
 }
