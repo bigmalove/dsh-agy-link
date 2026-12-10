@@ -26,6 +26,7 @@ import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-sla
 import type { PurposePolicy } from './purpose-policy.ts'
 import {
   buildDigest,
+  type DigestBudget,
   isForeignAssistant,
   isSyntheticHarnessMessage,
   isToolResultMessage,
@@ -376,6 +377,23 @@ interface DigestInput {
   inlineOnly?: boolean
 }
 
+/**
+ * Per-line caps for the history digest.
+ *
+ * Hybrid delivery has an archive file behind it, so a single oversized turn is
+ * clipped to 40 KB (tool results to 800 B) and the rest of the thread still
+ * travels. Inline-only delivery (`agyInlineContextOnly`, e.g. DSH Tavern rooms)
+ * has no archive to fall back on: clipping there silently loses the turn, and
+ * the 800-byte tool cap shreds host-tool envelopes (`story_context` /
+ * `submit_story` results) whose payload IS the story text. So inline-only caps
+ * every line at the inline room the digest actually has.
+ */
+function digestLineCaps(cfg: PluginConfig, inlineOnly: boolean): Pick<DigestBudget, 'maxLineBytes' | 'toolLineBytes'> {
+  if (!inlineOnly) return { maxLineBytes: 40_000 }
+  const inlineCap = Math.max(40_000, Math.min(cfg.contextTransferMaxBytes, promptBudgetBytes(cfg)))
+  return { maxLineBytes: inlineCap, toolLineBytes: inlineCap }
+}
+
 /** Apply the ADR-7 history digest for the chat branch (first contact / foreign turns). */
 async function applyContextDigest(input: DigestInput): Promise<{
   prompt: string
@@ -403,7 +421,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
     const digest = buildDigest(messages.slice(0, lastAssistantIdx + 1), 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
-      maxLineBytes: 40_000,
+      ...digestLineCaps(cfg, inlineOnly),
       includeTaskLine: false,
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
@@ -448,7 +466,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
     stagedIds = hist.stagedIds
     const foreignDigest = buildDigest(span, 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
-      maxLineBytes: 40_000,
+      ...digestLineCaps(cfg, inlineOnly),
       includeTaskLine: false,
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })

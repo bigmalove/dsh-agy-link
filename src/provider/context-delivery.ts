@@ -23,6 +23,8 @@ const FRAMING_RESERVE_BYTES = 2_000
 const ARCHIVE_POINTER_OVERHEAD_BYTES = 1_500
 /** Split digest body only at turn boundaries so multi-paragraph messages and fenced code blocks stay intact. */
 const TURN_BOUNDARY_RE = /\n\n(?=(?:User|Assistant(?: \(background report\))?|Tool result): )/
+/** Below this much leftover room a truncated prefix is noise, not context. */
+const MIN_SALVAGE_PREFIX_BYTES = 2_048
 
 export function defaultContextTransferDir(baseStateDir = stateDir()): string {
   return join(baseStateDir, 'context-transfer')
@@ -96,8 +98,18 @@ function trimDigestTailToBytes(digest: string, maxBytes: number): string {
   let used = 0
   for (let i = blocks.length - 1; i >= 0; i--) {
     const block = blocks[i]!
-    const add = utf8Bytes(block) + (kept.length > 0 ? 2 : 0)
-    if (used + add > budget) break
+    const sep = kept.length > 0 ? 2 : 0
+    const add = utf8Bytes(block) + sep
+    if (used + add > budget) {
+      // An older block bigger than the whole remaining budget used to be
+      // dropped outright (0 bytes), which silently emptied the floor right
+      // under the newest turn. Keep its newest-so-far PREFIX instead whenever
+      // a meaningful amount of room is left, so the newest turns stay whole AND
+      // the adjacent oversized turn still contributes what it can.
+      const remaining = budget - used - sep
+      if (remaining >= MIN_SALVAGE_PREFIX_BYTES) kept.unshift(trimToUtf8Bytes(block, remaining, false))
+      break
+    }
     kept.unshift(block)
     used += add
   }
