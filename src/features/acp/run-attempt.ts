@@ -503,14 +503,13 @@ export async function runAcpAttempt(
       }
       const verifiedTier = opened.planTier ?? proc.observedPlanTier
       if (account && verifiedTier !== undefined) deps.pool?.setAccountPlanTier?.(account.id, verifiedTier, 'acp')
-      if (Array.isArray(proc.advertisedModelIds) && proc.advertisedModelIds.length > 0) deps.onAcpModels?.(proc.advertisedModelIds, account?.id)
+      const acpModels = Array.isArray(proc.advertisedModels) && proc.advertisedModels.length > 0 ? proc.advertisedModels : proc.advertisedModelIds
+      if (Array.isArray(acpModels) && acpModels.length > 0) deps.onAcpModels?.(acpModels, account?.id)
       break
     } catch (err) {
       releaseRoute()
       const msg = err instanceof Error ? err.message : String(err)
-      if (input.signal?.aborted) {
-        return settleEarlyAbort(deps, input, slot, input.binding?.conversationId ?? null, msg)
-      }
+      if (input.signal?.aborted) return settleEarlyAbort(deps, input, slot, input.binding?.conversationId ?? null, msg)
       if (err instanceof AcpSessionHandoffError) {
         deps.log?.(`${msg} — refusing concurrent resume and CLI fallback`)
         return await settleEarlyFailure(deps, input, slot, input.binding?.conversationId ?? null, { kind: 'error', code: Err.BUSY, message: msg })
