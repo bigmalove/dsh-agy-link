@@ -86,8 +86,8 @@
     },
     "client": {
       "inject": [
-        "slots",
-        "locale"
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
       ],
       "platform": "web"
     }
@@ -120,10 +120,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/amlyczz/dsh-agy-link.git"
+    "url": "git+https://github.com/bigmalove/dsh-agy-link.git"
   },
   "bugs": {
-    "url": "https://github.com/amlyczz/dsh-agy-link/issues"
+    "url": "https://github.com/bigmalove/dsh-agy-link/issues"
   },
-  "homepage": "https://github.com/amlyczz/dsh-agy-link#readme"
+  "homepage": "https://github.com/bigmalove/dsh-agy-link#readme"
 }

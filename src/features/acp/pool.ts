@@ -49,8 +49,10 @@ export class AcpSessionPool {
   private lastSlotRecoveryAt: number | null = null
 
   constructor(private readonly opts: AcpPoolOptions) {
-    this.maxProcesses = opts.maxProcesses ?? 4
-    this.maxScopedProcesses = opts.maxScopedProcesses ?? Math.max(4, this.maxProcesses)
+    const envMax = Number(process.env.DSH_AGY_ACP_MAX_PROCESSES)
+    const defaultMax = Number.isFinite(envMax) && envMax >= 1 ? Math.floor(envMax) : 4
+    this.maxProcesses = opts.maxProcesses ?? defaultMax
+    this.maxScopedProcesses = opts.maxScopedProcesses ?? Math.max(defaultMax === 4 ? 4 : 2, this.maxProcesses)
     this.idleTtlMs = opts.idleTtlMs ?? 15 * 60_000
     const strays: StrayDeps | null = opts.strays === undefined
       ? (process.env.NODE_TEST_CONTEXT === undefined ? realStrayDeps() : null)

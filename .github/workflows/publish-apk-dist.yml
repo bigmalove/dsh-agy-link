@@ -1,0 +1,102 @@
+name: Publish APK distribution archive
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'test/**'
+      - '**/*.md'
+      - CHANGELOG.md
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-apk-dist-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/${{ github.ref_name }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package APK runtime archive
+        run: |
+          node scripts/build-apk-dist.mjs "$RUNNER_TEMP/apk-dist" "$(git rev-parse HEAD)" "${{ github.run_number }}" \
+            --repo "${{ github.repository }}" --branch "${{ github.ref_name }}"
+
+      - name: Publish runtime archive branch
+        id: distribution
+        shell: bash
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          archive="$RUNNER_TEMP/apk-dist/dsh-agy-link.tgz"
+          manifest="$RUNNER_TEMP/apk-dist/dsh-agy-link-manifest.json"
+          dist="runtime-archive-${GITHUB_REF_NAME}"
+          git worktree add --detach "$RUNNER_TEMP/dist"
+          (
+            cd "$RUNNER_TEMP/dist"
+            git checkout -q --orphan "$dist"
+            git rm -rfq .
+            cp "$archive" dsh-agy-link.tgz
+            git add dsh-agy-link.tgz
+            git commit -qm "dsh-agy-link archive for $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            git rev-parse HEAD > "$RUNNER_TEMP/archive-commit"
+          )
+          node scripts/build-apk-dist.mjs --attach-commit "$manifest" "$(cat "$RUNNER_TEMP/archive-commit")" "$archive"
+          cp "$manifest" "$RUNNER_TEMP/dist/dsh-agy-link-manifest.json"
+          (
+            cd "$RUNNER_TEMP/dist"
+            git add dsh-agy-link-manifest.json
+            git commit -qm "dsh-agy-link manifest for $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            ref="refs/heads/$dist"
+            sequence() {
+              node -e 'const n = Number(JSON.parse(require("node:fs").readFileSync(0, "utf8")).releaseSequence); console.log(Number.isSafeInteger(n) && n > 0 ? n : 0)'
+            }
+            local_seq=$(sequence < dsh-agy-link-manifest.json)
+            for attempt in 1 2 3 4 5; do
+              remote_head=$(git ls-remote --refs origin "$ref" | cut -f1)
+              if [ -n "$remote_head" ]; then
+                git fetch -q --depth 1 origin "$ref"
+                remote_head=$(git rev-parse FETCH_HEAD)
+                remote_seq=0
+                if git cat-file -e "FETCH_HEAD:dsh-agy-link-manifest.json" 2>/dev/null; then
+                  remote_seq=$(git show "FETCH_HEAD:dsh-agy-link-manifest.json" | sequence)
+                fi
+                if [ "$remote_seq" -ge "$local_seq" ]; then
+                  echo "Distribution already has release sequence $remote_seq"
+                  exit 0
+                fi
+              fi
+              if git push -q --force-with-lease="$ref:$remote_head" origin "HEAD:$ref"; then
+                echo "published=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+            echo "Failed to publish $ref after 5 attempts" >&2
+            exit 1
+          )
+          git worktree remove --force "$RUNNER_TEMP/dist"
+          ls -lh "$archive" "$manifest"
+
+      - name: Refresh jsDelivr cache (best effort)
+        if: steps.distribution.outputs.published == 'true'
+        run: |
+          dist="runtime-archive-${GITHUB_REF_NAME}"
+          curl -fsSL "https://purge.jsdelivr.net/gh/${{ github.repository }}@${dist}/dsh-agy-link-manifest.json" >/dev/null || true
