@@ -374,7 +374,10 @@ function classifyRun(input: {
     ...(failureBanner !== undefined ? { failureBanner } : {}),
   })
   if (failure && liveQuota && failure.code === Err.RATE_LIMIT && parser.stats.lastResultError === undefined && outcome.stderrTail === '') {
-    failure.message = 'Google Antigravity quota / rate limit reached (subagent/tool): ' + quotaFailover.errorText
+    const origin = quotaFailover.source === 'parent-retry-loop' ? 'parent retry loop' : 'subagent/tool'
+    failure.message = quotaFailover.bareResourceExhausted
+      ? `Google Antigravity upstream 429 (RESOURCE_EXHAUSTED, ${origin}; no account quota reset time — likely prompt/context rejection or transient limit rather than exhausted account quota): ${quotaFailover.errorText}`
+      : `Google Antigravity quota / rate limit reached (${origin}): ${quotaFailover.errorText}`
   }
   return { failure: withRunLogTail(failure, runLogText), rawErrText, runLogText, silentTimeout }
 }

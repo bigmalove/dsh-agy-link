@@ -2,20 +2,19 @@
 // Keeps subagent/tool 429 handling pure and compact outside attempt.ts.
 import {
   extractQuotaErrorModel,
+  isAuthoritativeQuotaError,
   isImageModelId,
   isModelScopedQuotaFailure,
   isModelScopedQuotaTool,
   isThirdPartyQuotaError,
   isTransientBurstRateLimit,
-  looksLikeAiCreditsLow,
   looksLikeHardRateLimit,
-  looksLikePrepaidBalanceEmpty,
   looksLikeTosViolation,
   parseResetDurationMs,
   type AgyEvent,
 } from '../common/types.ts'
 import { PREFERRED_IMAGE_QUOTA_MODEL } from '../common/model-lineup.ts'
-import { isGeminiKeyAccountId, modelFamilyOf, sharedArgonPeerFamily, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
+import { modelFamilyOf, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
 import { isGeminiApiKeyCompatibleModel, type AuthMode } from '../common/routing-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
 import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
@@ -31,6 +30,10 @@ export interface LiveQuotaFailoverState {
   cooledInLive: boolean
   /** The refusal was scoped to one model, so no family cooldown may be written. */
   modelScoped?: boolean
+  /** Origin of the live trigger (e.g. `parent-retry-loop` vs `subagent-transcript`). */
+  source?: SubagentQuotaExhaustedInfo['source']
+  /** True when upstream returned bare 429 RESOURCE_EXHAUSTED without authoritative quota depletion proof. */
+  bareResourceExhausted?: boolean
 }
 
 const DIRECT_QUOTA_TOOLS = new Set(['generate_image', 'invoke_subagent', 'swarm', 'run_workflow'])
@@ -161,6 +164,7 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
     const alt = findLiveFailoverAlternative(ctx, targetFamily, Date.now())
     const isParentLoop = info.source === 'parent-retry-loop'
     const subject = isParentLoop ? '主对话' : (info.role ? `子代理 (${info.role})` : '子代理/工具')
+    const bareResourceExhausted = !(info.authoritativeQuota ?? isAuthoritativeQuotaError(raw))
 
     if (alt && !triggeredKill) {
       triggeredKill = true
@@ -171,11 +175,38 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
         rawErrorText: raw,
         ...(resetTime === undefined ? {} : { resetTime }),
         cooledInLive: false,
+        source: info.source,
+        bareResourceExhausted,
         ...(modelScoped ? { modelScoped: true } : {}),
       }
+      const reason = bareResourceExhausted
+        ? '连续触发上游 429 (RESOURCE_EXHAUSTED，无账号配额重置信息)'
+        : '触发配额耗尽 (429)'
       ctx.emitNotice(
         `live-quota-switch-${ctx.account?.id ?? 'none'}-${targetFamily}`,
-        `[agy] ${subject}触发限流，已自动切换至可用账号 ${alt.alias || alt.id}...\n`,
+        `[agy] ${subject}${reason}，已自动切换至可用账号 ${alt.alias || alt.id}...\n`,
+      )
+      ctx.onTriggerKill()
+    } else if (!alt && isParentLoop && !triggeredKill) {
+      // Break an infinite/stuck parent 429 retry-loop without cooling down the account.
+      triggeredKill = true
+      state = {
+        family: targetFamily,
+        crossFamily: false,
+        errorText: raw.slice(0, 300),
+        rawErrorText: raw,
+        ...(resetTime === undefined ? {} : { resetTime }),
+        cooledInLive: false,
+        source: info.source,
+        bareResourceExhausted,
+        ...(modelScoped ? { modelScoped: true } : {}),
+      }
+      const reason = bareResourceExhausted
+        ? '连续触发上游 429 (RESOURCE_EXHAUSTED，无账号配额重置信息——可能是请求内容/上下文过大触发服务端拦截或瞬时限流，而非账号额度耗尽)'
+        : '连续触发配额耗尽 (429)'
+      ctx.emitNotice(
+        `live-quota-loop-${ctx.account?.id ?? 'none'}-${targetFamily}`,
+        `[agy] ${subject}${reason}，当前无其他可用账号，已终止重试\n`,
       )
       ctx.onTriggerKill()
     }

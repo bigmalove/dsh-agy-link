@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { looksLikeRateLimit, looksLikeHardRateLimit, looksLikeEligibilityFailure, looksLikeNetworkError, shouldMarkAuthRequired, looksLikeContextWindowExceeded } from '../../src/common/types.ts'
+import { looksLikeRateLimit, looksLikeHardRateLimit, isAuthoritativeQuotaError, looksLikeEligibilityFailure, looksLikeNetworkError, shouldMarkAuthRequired, looksLikeContextWindowExceeded } from '../../src/common/types.ts'
 
 // Captured verbatim from a real incident: a cortex tool / permission error
 // that the old loose classifier (bare `429` / bare `rate limit`) sometimes saw
@@ -102,4 +102,22 @@ test('looksLikeContextWindowExceeded matches token limit and context overflow si
   assert.equal(looksLikeContextWindowExceeded('model overloaded, please try again'), false)
   assert.equal(looksLikeContextWindowExceeded('rate limit reached: resets in 20m'), false)
 })
+
+test('isAuthoritativeQuotaError separates real quota exhaustion from bare 429 RESOURCE_EXHAUSTED', () => {
+  // Bare upstream 429 without reset window or quota-exhausted reason (e.g. prompt/context rejection)
+  assert.equal(
+    isAuthoritativeQuotaError('API error (attempt 3): transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'),
+    false,
+  )
+  assert.equal(isAuthoritativeQuotaError('RESOURCE_EXHAUSTED (code 429)'), false)
+  assert.equal(isAuthoritativeQuotaError('429 Too Many Requests; retry after 5 seconds'), false)
+
+  // Authoritative account/model quota depletion signatures
+  assert.equal(isAuthoritativeQuotaError('RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h10m.'), true)
+  assert.equal(isAuthoritativeQuotaError('{"details":[{"reason":"QUOTA_EXHAUSTED"}]}'), true)
+  assert.equal(isAuthoritativeQuotaError('You have exhausted your capacity on this model. Your quota will reset after 4h32m32s.'), true)
+  assert.equal(isAuthoritativeQuotaError('Your AI credits balance is too low.'), true)
+  assert.equal(isAuthoritativeQuotaError('RESOURCE_EXHAUSTED (code 429): Resets in 21m25s.'), true)
+})
+
 

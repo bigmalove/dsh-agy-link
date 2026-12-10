@@ -292,9 +292,15 @@ export class SubagentTracker {
 
       this.pollParentTranscript()
       this.parentQuota.poll(this.brainDir, (hit) => {
+        if (this.opts.onQuotaExhausted) {
+          this.opts.onQuotaExhausted(hit)
+          return
+        }
         const key = `parent-retry-loop-${this.conversationId}`
-        this.emitSubagentEvent(key, '[主对话] 连续触发配额限流，正在中断重试...\n', hit)
-        this.opts.onQuotaExhausted?.(hit)
+        const notice = hit.authoritativeQuota
+          ? '[主对话] 连续触发配额耗尽 (429)\n'
+          : '[主对话] 连续触发上游 429 (RESOURCE_EXHAUSTED，无账号配额重置信息，非必然额度耗尽)\n'
+        this.emitSubagentEvent(key, notice, hit)
       })
       this.taskActivity.poll(this.brainDir, (ev) => {
         this.emitSubagentEvent(ev.stepKey, ev.text, ev.raw)

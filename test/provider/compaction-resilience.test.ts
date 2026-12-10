@@ -18,6 +18,8 @@ import {
 } from '../../src/provider/prompt-text.ts'
 import { buildCompactionPrompt } from '../../src/provider/compaction-prompt.ts'
 import { ParentQuotaMonitor } from '../../src/features/subagent/parent-quota.ts'
+import { SubagentTracker } from '../../src/features/subagent/tracker.ts'
+import { createLiveQuotaController } from '../../src/provider/quota-failover.ts'
 import { selectSessionAccount } from '../../src/provider/account-selection.ts'
 import { streamWithEffortRetry } from '../../src/provider/retry-policy.ts'
 import { createToolWatchdog } from '../../src/provider/tool-watchdog.ts'
@@ -163,7 +165,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       writeFileSync(fullLog, JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }) + '\n')
 
       const monitor = new ParentQuotaMonitor()
-      const hits: Array<{ source: string; errorText: string }> = []
+      const hits: Array<{ source: string; errorText: string; authoritativeQuota?: boolean }> = []
 
       // 1-2 generic 429s followed by healthy PLANNER_RESPONSE -> no trigger, streak resets
       writeFileSync(fullLog, [
@@ -185,7 +187,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       monitor.poll(root, (h) => hits.push(h))
       assert.equal(hits.length, 0)
 
-      // 3 consecutive generic 429s -> fires once
+      // 3 consecutive generic 429s -> fires once with authoritativeQuota=false
       writeFileSync(fullLog, [
         JSON.stringify({ step_index: 6, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429)' }),
         JSON.stringify({ step_index: 7, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 2): RESOURCE_EXHAUSTED (code 429)' }),
@@ -194,8 +196,9 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       monitor.poll(root, (h) => hits.push(h))
       assert.equal(hits.length, 1)
       assert.equal(hits[0]!.source, 'parent-retry-loop')
+      assert.equal(hits[0]!.authoritativeQuota, false)
 
-      // Authoritative QUOTA_EXHAUSTED triggers at threshold=2
+      // Authoritative QUOTA_EXHAUSTED triggers at threshold=2 with authoritativeQuota=true
       monitor.reset()
       monitor.baseline(root)
       writeFileSync(fullLog, [
@@ -204,6 +207,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       ].join('\n') + '\n', { flag: 'a' })
       monitor.poll(root, (h) => hits.push(h))
       assert.equal(hits.length, 2)
+      assert.equal(hits[1]!.authoritativeQuota, true)
 
       // 1 generic 429 + Stop hook blocked termination -> fires immediately
       monitor.reset()
@@ -262,19 +266,30 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       assert.equal(pool2.getPoolData().lastActiveAccountId, acc2.id)
       assert.equal(readFileSync(invFile, 'utf8').split('\n').filter(Boolean).length, 2)
 
-      // 1 isolated account (no alternative) -> never killed prematurely on 429 and never cooled down
+      // 1 isolated account (no alternative) -> breaks the stuck 15s parent 429 loop quickly without cooling down
       writeFileSync(invFile, '')
       process.env.FAKE_AGY_FAIL_ALL = '1'
-      process.env.FAKE_AGY_LOOP_WAIT_MS = '300'
+      process.env.FAKE_AGY_LOOP_WAIT_MS = '15000'
       const pool1 = new AccountPoolManager(join(root, 'pool1'))
       pool1.setAccountEnabled('acc_primary', false)
       const solo = pool1.createAccountSlot('Solo')
       const { adapter: a1 } = makeAdapter(join(root, 'a1'), {}, { pool: pool1 })
+      const t1 = Date.now()
       const chunks1 = await collect(a1.stream(opts([msg('user', 'summarize solo')], { purpose: 'compaction' as never })))
-      const finish1 = chunks1[chunks1.length - 1] as { type: string; reason: { kind: string; failure?: { code: string } } }
+      const elapsed1 = Date.now() - t1
+      const finish1 = chunks1[chunks1.length - 1] as { type: string; reason: { kind: string; failure?: { code: string; message?: string } } }
       assert.equal(finish1.reason.kind, 'error')
       assert.equal(finish1.reason.failure?.code, Err.RATE_LIMIT)
+      assert.ok(elapsed1 < 9000, `expected solo parent 429 loop to terminate well before 15s wait, took ${elapsed1}ms`)
       assert.equal(solo.cooldowns.google, undefined, 'solo account must not enter cooldown')
+      assert.match(finish1.reason.failure?.message ?? '', /no account quota reset time/i)
+      assert.doesNotMatch(finish1.reason.failure?.message ?? '', /\(subagent\/tool\)/)
+      const soloReasoning = chunks1
+        .filter((c): c is Extract<StreamChunk, { type: 'reasoning-delta' }> => c.type === 'reasoning-delta')
+        .map((c) => c.text)
+        .join('')
+      assert.doesNotMatch(soloReasoning, /连续触发配额限流，正在中断重试/)
+      assert.match(soloReasoning, /RESOURCE_EXHAUSTED.*已终止重试/)
     } finally {
       process.env.FAKE_AGY_MODE = prevMode
       if (prevInv === undefined) delete process.env.FAKE_AGY_INVOCATION_FILE
@@ -465,5 +480,100 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
     })
     const outcome = await proc.outcome
     assert.equal(outcome.timedOut, true, 'run.go 429 retry stderr spam must not keep watchdog alive')
+  })
+
+  test('7. LiveQuotaController & SubagentTracker distinguish bare 429 from quota exhaustion and break solo parent loops without cooldown', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-solo-parent-loop-'))
+    try {
+      const pool = new AccountPoolManager(join(root, 'pool'))
+      pool.setAccountEnabled('acc_primary', false)
+      const solo = pool.createAccountSlot('Solo')
+
+      // Bare RESOURCE_EXHAUSTED (no reset time / no QUOTA_EXHAUSTED) on solo account -> kills loop, explains non-quota cause, no cooldown
+      const bareNotices: string[] = []
+      let bareKills = 0
+      const bareCtrl = createLiveQuotaController({
+        pool,
+        account: solo,
+        inputFamily: 'google',
+        activeModel: 'gemini-4-hydrogen',
+        emitNotice: (_k, text) => bareNotices.push(text),
+        onTriggerKill: () => { bareKills += 1 },
+      })
+      bareCtrl.handleQuotaExhausted({
+        source: 'parent-retry-loop',
+        errorText: 'API error (attempt 3): transport error (ResourceExhausted, HTTP 429): Resource has been exhausted (e.g. check quota).',
+        authoritativeQuota: false,
+      })
+      assert.equal(bareKills, 1)
+      assert.equal(bareCtrl.failoverState()?.bareResourceExhausted, true)
+      assert.equal(bareCtrl.failoverState()?.source, 'parent-retry-loop')
+      assert.equal(bareCtrl.failoverState()?.cooledInLive, false)
+      assert.equal(pool.getAccount(solo.id)?.cooldowns.google, undefined)
+      assert.equal(bareNotices.length, 1)
+      assert.match(bareNotices[0]!, /RESOURCE_EXHAUSTED/)
+      assert.match(bareNotices[0]!, /而非账号额度耗尽/)
+      assert.match(bareNotices[0]!, /已终止重试/)
+
+      // Authoritative quota exhaustion on solo account -> kills loop with accurate quota-exhausted notice, still no cooldown
+      const authNotices: string[] = []
+      let authKills = 0
+      const authCtrl = createLiveQuotaController({
+        pool,
+        account: solo,
+        inputFamily: 'google',
+        activeModel: 'gemini-4-hydrogen',
+        emitNotice: (_k, text) => authNotices.push(text),
+        onTriggerKill: () => { authKills += 1 },
+      })
+      authCtrl.handleQuotaExhausted({
+        source: 'parent-retry-loop',
+        errorText: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h10m.',
+        authoritativeQuota: true,
+      })
+      assert.equal(authKills, 1)
+      assert.equal(authCtrl.failoverState()?.bareResourceExhausted, false)
+      assert.equal(authNotices.length, 1)
+      assert.match(authNotices[0]!, /配额耗尽 \(429\)/)
+      assert.match(authNotices[0]!, /已终止重试/)
+
+      // SubagentTracker delegates parent-retry-loop notice to onQuotaExhausted when provided (no duplicate/premature "正在中断重试")
+      const convId = 'conv-tracker-notice'
+      const logsDir = join(root, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
+      mkdirSync(logsDir, { recursive: true })
+      writeFileSync(join(logsDir, 'transcript_full.jsonl'), [
+        JSON.stringify({ step_index: 1, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429)' }),
+        JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 2): RESOURCE_EXHAUSTED (code 429)' }),
+        JSON.stringify({ step_index: 3, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 3): RESOURCE_EXHAUSTED (code 429)' }),
+      ].join('\n') + '\n')
+
+      const delegatedEvents: string[] = []
+      let delegatedHits = 0
+      const delegatedTracker = new SubagentTracker({
+        conversationId: convId,
+        accountHome: root,
+        pollIntervalMs: 5000,
+        onEvent: (ev) => { if (ev.kind === 'step') delegatedEvents.push(ev.text) },
+        onQuotaExhausted: () => { delegatedHits += 1 },
+      })
+      delegatedTracker.poll(true)
+      assert.equal(delegatedHits, 1)
+      assert.equal(delegatedEvents.length, 0, 'delegated tracker must not emit premature duplicate notice before quota controller')
+
+      // Without onQuotaExhausted, standalone tracker emits accurate bare-429 notice without falsely claiming abort
+      const standaloneEvents: string[] = []
+      const standaloneTracker = new SubagentTracker({
+        conversationId: convId,
+        accountHome: root,
+        pollIntervalMs: 5000,
+        onEvent: (ev) => { if (ev.kind === 'step') standaloneEvents.push(ev.text) },
+      })
+      standaloneTracker.poll(true)
+      assert.equal(standaloneEvents.length, 1)
+      assert.match(standaloneEvents[0]!, /RESOURCE_EXHAUSTED/)
+      assert.doesNotMatch(standaloneEvents[0]!, /正在中断重试/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

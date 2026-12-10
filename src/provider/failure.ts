@@ -8,6 +8,7 @@ import {
   ELIGIBILITY_ERROR_HINT,
   extractAgyFailureBanner,
   HEADLESS_PERMISSION_ERROR_HINT,
+  isAuthoritativeQuotaError,
   isTransientBurstRateLimit,
   isTransientUpstreamBanner,
   looksLikeAiCreditsLow,
@@ -83,13 +84,16 @@ function classifyPolicyOrQuota(c: FailureContext): AttemptFailure | null {
     const aiCreditsLow = looksLikeAiCreditsLow(c.rawErrText) || looksLikeAiCreditsLow(bestMsg)
     const transientBurst = !aiCreditsLow && isTransientBurstRateLimit(c.rawErrText)
     const hard = !transientBurst && (looksLikeHardRateLimit(c.rawErrText) || aiCreditsLow)
+    const authoritativeQuota = aiCreditsLow || isAuthoritativeQuotaError(c.rawErrText) || isAuthoritativeQuotaError(bestMsg)
     return {
       kind: 'error',
       code: hard ? Err.RATE_LIMIT : Err.OVERLOADED,
       message: aiCreditsLow
         ? 'Google Antigravity AI credits balance is too low: ' + bestMsg
         : hard
-          ? 'Google Antigravity quota / rate limit reached: ' + bestMsg
+          ? authoritativeQuota
+            ? 'Google Antigravity quota / rate limit reached: ' + bestMsg
+            : 'Google Antigravity upstream 429 (RESOURCE_EXHAUSTED, no account quota reset time — likely prompt/context rejection or transient limit rather than exhausted account quota): ' + bestMsg
           : 'Google Antigravity quota / rate limit reached (server capacity overloaded): ' + bestMsg,
     }
   }

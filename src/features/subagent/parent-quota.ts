@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   extractQuotaErrorModel,
+  isAuthoritativeQuotaError,
   isTransientBurstRateLimit,
   looksLikeHardRateLimit,
   looksLikeTosViolation,
@@ -18,6 +19,8 @@ export interface SubagentQuotaExhaustedInfo {
   errorText: string
   model?: string
   resetMs?: number
+  /** True when the error carries authoritative account/model quota proof (vs bare 429 RESOURCE_EXHAUSTED). */
+  authoritativeQuota?: boolean
   /** The refusal is scoped to one model (image model / "on this model"). */
   modelScoped?: boolean
   role?: string
@@ -92,12 +95,6 @@ function readLogDelta(cursor: LogCursor): string[] {
   const parts = chunk.split('\n')
   cursor.rest = parts.pop() ?? ''
   return parts.filter((line) => line.trim() !== '')
-}
-
-function isAuthoritativeParentQuota(text: string): boolean {
-  if (/\bQUOTA_EXHAUSTED\b|individual quota reached/i.test(text)) return true
-  const resetMs = parseResetDurationMs(text)
-  return resetMs !== undefined && resetMs > 30_000
 }
 
 export class ParentQuotaMonitor {
@@ -187,7 +184,7 @@ export class ParentQuotaMonitor {
       }
       this.hardQuotaStreak += 1
       this.lastHardQuotaError = errText
-      const threshold = isAuthoritativeParentQuota(errText) ? AUTHORITATIVE_RETRY_THRESHOLD : GENERIC_RETRY_THRESHOLD
+      const threshold = isAuthoritativeQuotaError(errText) ? AUTHORITATIVE_RETRY_THRESHOLD : GENERIC_RETRY_THRESHOLD
       if (!this.fired && this.hardQuotaStreak >= threshold) {
         this.emitHit(errText, onHit)
       }
@@ -222,6 +219,7 @@ export class ParentQuotaMonitor {
     onHit({
       source: 'parent-retry-loop',
       errorText,
+      authoritativeQuota: isAuthoritativeQuotaError(errorText),
       ...(model ? { model } : {}),
       ...(resetMs !== undefined ? { resetMs } : {}),
     })

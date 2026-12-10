@@ -237,6 +237,22 @@ export function isTransientBurstRateLimit(text?: string): boolean {
   return resetMs !== undefined && resetMs > 0 && resetMs <= TRANSIENT_BURST_CAP_MS
 }
 
+/**
+ * True when a 429 / quota error carries authoritative proof of account or model
+ * quota depletion (`QUOTA_EXHAUSTED`, `Individual quota reached`, `exhausted
+ * your quota/capacity`, AI credits/prepaid exhaustion, third-party quota hint,
+ * or a server reset window > 30s), as opposed to a bare generic
+ * `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted` that Google also
+ * returns for prompt/context rejections or transient server limits.
+ */
+export function isAuthoritativeQuotaError(text?: string): boolean {
+  if (!text) return false
+  if (looksLikeAiCreditsLow(text) || looksLikePrepaidBalanceEmpty(text) || isThirdPartyQuotaError(text)) return true
+  if (/\bQUOTA_EXHAUSTED\b|individual quota reached|exhausted your (?:quota|capacity)/i.test(text)) return true
+  const resetMs = parseResetDurationMs(text)
+  return resetMs !== undefined && resetMs > TRANSIENT_BURST_CAP_MS
+}
+
 /** Extract Google RPC error metadata model slug (e.g. "gemini-3.1-flash-image"), if present. */
 export function extractQuotaErrorModel(text?: string): string | undefined {
   if (!text) return undefined
