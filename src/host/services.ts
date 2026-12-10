@@ -517,6 +517,19 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
       appendRecordTo(sessionId, TRANSLATION_RECORD_TYPE, record, 'persist translation record'),
   })
 
+  /**
+   * Re-read the effective config on the next `getConfig()` call.
+   *
+   * `setOverride` already does this for our own writes; a host that edits
+   * `runtime-overrides.json` itself (DSHT's settings panel) needs the same
+   * effect without a restart — the 2 s cache would otherwise serve the old
+   * snapshot to every service built from it.
+   */
+  const invalidateConfig = (): void => {
+    binCache = undefined
+    getConfig.invalidate()
+  }
+
   const setOverride = (key: string, value: unknown): void => {
     binCache = undefined
     const file = overridesPath()
@@ -555,7 +568,7 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     sessions: sessionsSvc, activeRun: (id) => adapter.activeRun(id), store,
   })
   return {
-    getConfig, log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, routingBus, quota, quotaRefresher, warmup, semaphore,
+    getConfig, invalidateConfig, log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, routingBus, quota, quotaRefresher, warmup, semaphore,
     catalog, auth, poolAuth, runs, adapter, acpPool, backgroundWakeup, ecosystem, imageService, translation, translationWorkers, btw, setOverride,
     armForcedPlan: forcedPlan.arm, clearForcedPlan: forcedPlan.clear, readSessionImage: (ref: import('./media.ts').MediaRefLike) => readSessionImage(ctx, dshHome(), ref),
     readEffortUnsupported: effortStore.read, rememberEffortUnsupported: rememberEffortGuarded,

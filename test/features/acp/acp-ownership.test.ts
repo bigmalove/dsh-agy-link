@@ -11,6 +11,8 @@
 // process.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { join } from 'node:path'
+import { stateDir } from '../../../src/common/config.ts'
 import {
   isForeignAcpCommandLine,
   isOwnedAcpCommandLine,
@@ -74,5 +76,8 @@ test('isForeignAcpCommandLine spots a sibling plugin that carries its own --log-
 })
 
 test('ownedAcpLogDir points into the plugin state directory', () => {
-  assert.match(ownedAcpLogDir().replace(/\\/g, '/'), /\.dsh\/agy-link\/logs$/)
+  // Derived, not hardcoded: DSH_HOME differs per install (.dsh, .dsh-desktop, a
+  // sandboxed test home), and the ownership contract is "our own state dir".
+  assert.equal(ownedAcpLogDir(), join(stateDir(), 'logs'))
+  assert.match(ownedAcpLogDir().replace(/\\/g, '/'), /agy-link\/logs$/)
 })

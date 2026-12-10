@@ -38,6 +38,21 @@ export interface BridgeStep extends AssemblyStep {
   handoffTools?: ReadonlySet<string>
   /** Re-enter the host driver's initiator scope for this validated live step. */
   runInInitiator?: <T>(fn: () => T) => T
+  /**
+   * A lease minted for an AUX call that opted into host tools
+   * (`agyEnableAuxTools`): synthetic agent identity, no host tool set, and ONLY
+   * `handoffTools` are admitted on `/call` (everything else is 403).
+   */
+  standalone?: boolean
+}
+
+/** Options `enterHostStep` needs; the aux-tool opt-in never reaches `enter`. */
+type HostStepOptions = Pick<GenerateOptions, 'tools' | 'signal'> & {
+  sessionId?: string
+  purpose?: string
+  toolChoice?: unknown
+  hostHandoffTools?: readonly string[]
+  agyEnableAuxTools?: boolean
 }
 
 /**
@@ -158,9 +173,76 @@ export class BridgeSteps {
     }
   }
 
+  /**
+   * Mint a step-scoped standalone handoff lease for an aux call that opted in
+   * with `agyEnableAuxTools` (DSHT's `callModel({ tools, onToolCall })`).
+   *
+   * An aux call never runs inside the DSH driver, so there is no
+   * `system-prompt/assemble` capture to borrow: this lease owns a synthetic
+   * agent identity (the REAL session id, so the host can find its live run),
+   * advertises exactly `options.tools`, and admits only the handoff subset.
+   */
+  enterStandalone(options: HostStepOptions, onChange?: () => void) {
+    const sessionId = String(options.sessionId ?? '')
+    if (sessionId === '') return undefined
+    const handoffTools = resolveHostHandoffTools(options)
+    if (handoffTools.size === 0) return undefined
+    const agent: AssemblyStep['agent'] = { session: { id: sessionId } }
+    const turnSignal = options.signal ?? new AbortController().signal
+    const stop = new AbortController()
+    const signal = AbortSignal.any([turnSignal, stop.signal])
+    const step: BridgeStep & { stop: AbortController } = {
+      agent,
+      signal,
+      // No host tool set exists for an aux call: the advertised surface is
+      // exactly `schemas`, and nothing else is admitted. Reporting them through
+      // `view` keeps the dispatch's "step is disposed" heuristic honest.
+      toolSet: { view: () => new Map<string, unknown>((options.tools ?? []).map((tool) => [tool.name, tool] as const)) },
+      schemas: options.tools ?? [],
+      handoffTools,
+      standalone: true,
+      stop,
+    }
+    const token = randomBytes(32).toString('hex')
+    this.active.set(token, step)
+    let released = false
+    let bound = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      turnSignal.removeEventListener('abort', onTurnAbort)
+      if (this.active.get(token) === step) this.active.delete(token)
+      if (!stop.signal.aborted) stop.abort()
+      if (bound) onChange?.()
+    }
+    const onTurnAbort = (): void => release()
+    turnSignal.addEventListener('abort', onTurnAbort, { once: true })
+    if (turnSignal.aborted) release()
+    return {
+      /** Single-owner lease: the key is accepted for API parity and ignored. */
+      bind: (_key: string): string => {
+        step.signal.throwIfAborted()
+        bound = true
+        if (!released) this.active.set(token, step)
+        onChange?.()
+        return token
+      },
+      hold: (): void => {},
+      resume: (): void => {
+        if (!released) this.active.set(token, step)
+      },
+      close: (): boolean => {
+        release()
+        return true
+      },
+      drain: async (): Promise<void> => {},
+      standaloneToken: (): string => token,
+    }
+  }
+
   enter(
     agent: object | undefined,
-    options: Pick<GenerateOptions, 'tools' | 'signal'> & { sessionId?: string; purpose?: string; toolChoice?: unknown; hostHandoffTools?: readonly string[] },
+    options: HostStepOptions,
     runInInitiator?: <T>(fn: () => T) => T,
     onChange?: () => void,
   ) {
@@ -358,7 +440,10 @@ export function enterHostStep(
   // Only re-enter DSH's initiator AsyncLocalStorage boundary for calls backed by
   // a live capability token captured inside the agent's own active driver.
   const runInInitiator = agent !== undefined ? boundaryFor(agents, agent, options.sessionId) : undefined
+  // An aux call that asked for host tools (`agyEnableAuxTools`) has no live
+  // assembly step to borrow, so it gets its own standalone handoff lease.
   const lease = steps.enter(agent, options, runInInitiator, onChange)
+    ?? (options.agyEnableAuxTools === true ? steps.enterStandalone(options, onChange) : undefined)
   if (!lease) return
   // Under Programmatic Tool Calling the step's `schemas` list is folded down to
   // `run_code` alone (issue #271). Passing that through leaves agy blind to the

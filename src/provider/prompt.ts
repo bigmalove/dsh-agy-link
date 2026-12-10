@@ -13,7 +13,7 @@ import { resolvePromptBinding, type PromptPlanDeps } from './prompt-binding.ts'
 export type { ActiveRunView, PromptPlanDeps } from './prompt-binding.ts'
 import { protectTrailingRequest } from './live-last-request.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
-import type { SessionBinding } from '../host/sessions.ts'
+import { lineageBindingKey, type SessionBinding } from '../host/sessions.ts'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { CallContext } from './call-context.ts'
 import { buildCompactionPrompt } from './compaction-prompt.ts'
@@ -122,7 +122,15 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   const { isAux, isTranslateSession, translateSession, sessionKey, isImage, workspaceRoot, neutralAuxWorkspace } = ctx
   const messages = options.messages
   const { lastAssistantIdx, trailingUser } = trailingSpanOf(messages)
-  const bindingKey = isTranslateSession && sessionKey !== '' ? `${sessionKey}#tsl` : sessionKey
+  // A declared lineage/branch label gets its OWN conversation binding keyed
+  // `<sessionId>#lin:<label>` while `sessionKey` stays the real host session id
+  // (agents.get / sessions.get / BridgeSteps / activeRuns all keep resolving it).
+  const lineage = typeof options.agySessionLineage === 'string' ? options.agySessionLineage.trim() : ''
+  const bindingKey = isTranslateSession && sessionKey !== ''
+    ? `${sessionKey}#tsl`
+    : !isTranslateSession && lineage !== '' && sessionKey !== ''
+      ? lineageBindingKey(sessionKey, lineage)
+      : sessionKey
   let persistBinding = policy.persistBinding(isTranslateSession)
   const sessionAccountKey = account ? `${bindingKey}:${account.id}` : bindingKey
   const currentModel = activeModel === '' ? cfg.defaultModel : activeModel
@@ -132,6 +140,8 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     : resolvePromptBinding({
       cfg, ctx, account, activeModel, currentModel, persistBinding,
       bindingKey, sessionAccountKey, messages, lastAssistantIdx, deps,
+      ...(lineage !== '' ? { lineage } : {}),
+      ...(options.agyDisableCompactionDetection === true ? { disableCompactionDetection: true } : {}),
     })
   const { binding, compactionNotice } = resolvedBinding
   // A one-shot that borrowed the sessionId must not write its throwaway
@@ -150,6 +160,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   if (branch.digest !== 'none') {
     const digestRes = await applyContextDigest({
       mode: branch.digest, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps,
+      inlineOnly: options.agyInlineContextOnly === true,
     })
     prompt = digestRes.prompt
     historicalStagedIds = digestRes.stagedIds
@@ -169,17 +180,21 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     newlySentImageIds.push(...staged.stagedIds)
     stagedImages.push(...staged.stagedImages)
   }
+  // A host-tool protocol step (including an aux call that opted into tools)
+  // needs its toolChoice directive and system prompt even when the global
+  // mcpBridge / forwardSystemPrompt switches are off.
+  const hostToolMode = needsHostToolProtocol(options, isAux)
   const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
-  const toolChoiceHint = !isAux ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
+  const toolChoiceHint = !isAux || hostToolMode ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
   const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
   const routing = bridgeHint + toolChoiceHint + subagentHint
   // A host-declared auxiliary purpose (issue #262) gets its system slot only
   // when it explicitly supplied one: dsh-timeline's level-0 report forbids
   // tools and must not inherit the main prompt, while its level-1+ summaries
   // carry their JSON-schema/style instructions in `options.system`.
-  const hostToolMode = needsHostToolProtocol(options, isAux)
-  const forward = ((cfg.forwardSystemPrompt || hostToolMode) && !isAux) || ctx.isReview || ctx.isTitle
+  const forward = ((cfg.forwardSystemPrompt || hostToolMode) && (!isAux || hostToolMode)) || ctx.isReview || ctx.isTitle
     || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
+    || (options.agyPreserveCompactionPrompt === true && typeof options.system === 'string' && options.system.trim() !== '')
   const bindingForDelta = persistBinding ? binding : undefined
   const delta = forward ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, bindingForDelta) : undefined
   const maxBytes = promptBudgetBytes(cfg)
@@ -191,7 +206,10 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
       : undefined
     const slashBytes = leadingSlash ? utf8Bytes(leadingSlash.commandLine) + 2 : 0
     const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages) : undefined
-    const delivered = await deliverSystemPrompt(delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta)
+    const delivered = await deliverSystemPrompt(
+      delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta,
+      options.agyInlineContextOnly === true,
+    )
     prompt = delivered.prompt
     delta.nextPrefixFilesExpireAt = delivered.expiresAt
   } else {
@@ -257,8 +275,15 @@ function buildBranchPrompt(input: BranchPromptInput): { prompt: string; digest: 
       : text
     return { prompt, digest: 'none' }
   }
-  if (ctx.isAux && options.purpose === 'compaction') {
-    return { prompt: buildCompactionPrompt(messages, cfg.compactionMaxChars, promptBudgetBytes(cfg)), digest: 'none' }
+  if (ctx.isAux && (options.purpose === 'compaction' || options.agyPreserveCompactionPrompt === true)) {
+    // `agyPreserveCompactionPrompt` keeps the host's own (Chinese) compaction
+    // system prompt: no English summarizer framing, full flatten budget.
+    return {
+      prompt: buildCompactionPrompt(messages, cfg.compactionMaxChars, promptBudgetBytes(cfg), {
+        preserveHostPrompt: options.agyPreserveCompactionPrompt === true,
+      }),
+      digest: 'none',
+    }
   }
 
   return { prompt: buildChatPromptText({ binding, lastAssistantIdx, messages }), digest: binding === undefined ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign' }
@@ -301,7 +326,7 @@ function buildChatPromptText(input: ChatPromptInput): string {
   const isBridgeToolResult = (m: Message): boolean => {
     if (!isToolResultMessage(m)) return false
     const callId = toolCallIdOf(m)
-    return callId !== null && callId.startsWith('agytc-bridge-')
+    return callId !== null && (callId.startsWith('agytc-bridge-') || callId.startsWith('agy-mcp-'))
   }
   // The answer to the bridge's question (issue #236) is a host result object;
   // agy gets it as readable Q/A lines quoting the question it asked.
@@ -347,6 +372,8 @@ interface DigestInput {
   prompt: string
   stagedDirs: string[]
   deps: PromptPlanDeps
+  /** Inline-only delivery: never stage a `.md` archive file (`agyInlineContextOnly`). */
+  inlineOnly?: boolean
 }
 
 /** Apply the ADR-7 history digest for the chat branch (first contact / foreign turns). */
@@ -356,6 +383,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
   coveredHistory: boolean
 }> {
   const { mode, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps } = input
+  const inlineOnly = input.inlineOnly === true
   if (mode === 'first') {
     // First contact / account switch / model switch / compaction re-seed: the
     // new agy conversation has seen NOTHING, so seed it with a history digest.
@@ -382,6 +410,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
     const liveWrapped = wrapLiveRequest(prompt)
     const delivered = await deps.deliverContext(digest, ctx.sessionKey, stagedDirs, {
       liveRequestBytes: utf8Bytes(liveWrapped),
+      ...(inlineOnly ? { inlineOnly: true } : {}),
     })
     return {
       prompt: delivered !== '' ? liveWrapped + delivered : prompt,
@@ -427,6 +456,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
       const liveWrapped = wrapLiveRequest(out)
       const delivered = await deps.deliverContext(foreignDigest, ctx.sessionKey, stagedDirs, {
         liveRequestBytes: utf8Bytes(liveWrapped),
+        ...(inlineOnly ? { inlineOnly: true } : {}),
       })
       if (delivered !== '') out = liveWrapped + delivered
     }

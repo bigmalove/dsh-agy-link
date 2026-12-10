@@ -54,10 +54,60 @@ async function spillPrefix(
   return { system, snapshots }
 }
 
+/**
+ * Head + tail preview of `text` inside `room` bytes, with no pointer to a file.
+ * Used by inline-only delivery, where nothing may be written to disk.
+ */
+function previewInline(text: string, room: number): string {
+  if (room <= 0) return ''
+  if (utf8Bytes(text) <= room) return text
+  const marker = '\n[…system instructions elided to fit the single-message budget…]\n'
+  const half = Math.floor(Math.max(0, room - utf8Bytes(marker)) / 2)
+  if (half <= 0) return trimToUtf8Bytes(text, room, false)
+  const tailBytes = Buffer.from(text).subarray(-half)
+  let start = 0
+  while (start < tailBytes.length && (tailBytes[start]! & 0xc0) === 0x80) start++
+  return trimToUtf8Bytes(text, half, false) + marker + tailBytes.toString('utf8', start)
+}
+
+/**
+ * Budget-only delivery: trim the system prefix and the live request to fit one
+ * message WITHOUT staging an archive file (or promising one in the prompt).
+ * The newest user text is kept verbatim whenever it can share the budget.
+ */
+function composeInline(
+  delta: SystemDelta,
+  live: string,
+  routing: string,
+  slashBytes: number,
+  maxBytes: number,
+  latestUserText?: string,
+): string {
+  const room = Math.max(0, maxBytes - utf8Bytes(routing) - slashBytes)
+  const system = systemPrefix(delta.system, delta.snapshots)
+  const systemPart = previewInline(system, Math.floor(room * 0.6))
+  const liveRoom = Math.max(0, room - utf8Bytes(systemPart) - (systemPart === '' ? 0 : 2))
+  let livePart: string
+  if (latestUserText && latestUserText !== live && live.endsWith(latestUserText)
+    && utf8Bytes(latestUserText) < liveRoom) {
+    const precedingRoom = liveRoom - utf8Bytes(latestUserText) - 2
+    const preceding = previewInline(live.slice(0, -latestUserText.length), precedingRoom)
+    livePart = preceding === '' ? latestUserText : preceding + '\n\n' + latestUserText
+  } else {
+    livePart = previewInline(live, liveRoom)
+  }
+  if (livePart === '' && latestUserText) livePart = trimToUtf8Bytes(latestUserText, liveRoom)
+  const prompt = routing + [systemPart, livePart].filter(Boolean).join('\n\n')
+  if (utf8Bytes(prompt) + slashBytes <= maxBytes) return prompt
+  return trimToUtf8Bytes(prompt, Math.max(0, maxBytes - slashBytes), false)
+}
+
 export async function deliverSystemPrompt(
   delta: SystemDelta, live: string, routing: string, sessionKey: string, stagedDirs: string[], slashBytes: number,
-  maxBytes: number, latestUserText?: string, refreshDelta?: SystemDelta,
+  maxBytes: number, latestUserText?: string, refreshDelta?: SystemDelta, inlineOnly = false,
 ): Promise<{ prompt: string; expiresAt?: number }> {
+  // Inline-only (agyInlineContextOnly): no archive files and no pointer lines.
+  if (inlineOnly) return { prompt: composeInline(delta, live, routing, slashBytes, maxBytes, latestUserText) }
   let expiresAt = delta.nextPrefixFilesExpireAt
   if (expiresAt && !stagedDirs.includes(defaultContextTransferDir())) stagedDirs.push(defaultContextTransferDir())
   async function archive(body: string): Promise<string> {

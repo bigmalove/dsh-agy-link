@@ -18,6 +18,8 @@ export interface HostToolProtocolOptions {
   tools?: readonly HostToolDef[] | undefined
   toolChoice?: unknown
   hostHandoffTools?: readonly string[] | undefined
+  /** The caller opted an auxiliary call (DSHT `callModel({ tools, onToolCall })`) into host tools. */
+  agyEnableAuxTools?: boolean
 }
 
 /** Extract explicitly named tool(s) from a `toolChoice` directive across protocol shapes. */
@@ -76,13 +78,21 @@ export function resolveHostHandoffTools(options: HostToolProtocolOptions): Reado
 }
 
 /**
- * True when a chat step requires step-scoped host tool bridging + system prompt
+ * True when a step requires step-scoped host tool bridging + system prompt
  * forwarding even if the user left global `mcpBridge` / `forwardSystemPrompt` off.
+ *
+ * Auxiliary calls are excluded by default: DSH blocks background work from
+ * minting bridge steps. A host package that explicitly asks for a
+ * step-scoped standalone handoff bridge (`agyEnableAuxTools`, e.g. DSH
+ * Tavern's `callModel({ tools, onToolCall })`) is the one exception — its
+ * purpose is a host-declared one, so the purpose gate does not apply either.
  */
 export function needsHostToolProtocol(options: HostToolProtocolOptions, isAux = false): boolean {
-  if (isAux) return false
-  if (options.purpose !== undefined && options.purpose !== 'chat') return false
-  if (!Array.isArray(options.tools) || options.tools.length === 0) return false
+  const tools = Array.isArray(options.tools) ? options.tools : []
+  if (tools.length === 0) return false
+  const auxTools = isAux && options.agyEnableAuxTools === true
+  if (isAux && !auxTools) return false
+  if (!auxTools && options.purpose !== undefined && options.purpose !== 'chat') return false
   return hasForcedToolChoice(options.toolChoice) || resolveHostHandoffTools(options).size > 0
 }
 

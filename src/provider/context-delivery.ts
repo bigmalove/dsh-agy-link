@@ -31,6 +31,12 @@ export function defaultContextTransferDir(baseStateDir = stateDir()): string {
 export interface DeliverContextOptions {
   /** UTF-8 bytes already committed to the live request + framing ahead of the digest. */
   liveRequestBytes?: number
+  /**
+   * Never write a `.md` archive pointer: over-budget digests are inline-trimmed
+   * to the newest turns that fit. Hosts that cannot read files from the agy
+   * sandbox (DSH Tavern's inline-only rooms) rely on this.
+   */
+  inlineOnly?: boolean
 }
 
 /**
@@ -112,6 +118,11 @@ export async function deliverContext(
   const safeInlineRoom = Math.max(0, promptBudgetBytes(cfg) - liveBytes - FRAMING_RESERVE_BYTES)
   const inlineCeiling = Math.min(cfg.contextTransferFileAboveBytes, safeInlineRoom)
   if (bytes <= inlineCeiling) return digest
+  // Inline-only: no archive file, no `[Read the complete …]` pointer. Keep the
+  // newest turns that fit the same budget the hybrid tail would have used.
+  if (opts?.inlineOnly === true) {
+    return trimDigestTailToBytes(digest, Math.min(cfg.contextTransferMaxBytes, safeInlineRoom))
+  }
 
   const tailBudget = Math.min(cfg.contextTransferFileAboveBytes, cfg.contextTransferMaxBytes, safeInlineRoom) - ARCHIVE_POINTER_OVERHEAD_BYTES
   const { archive, recent } = splitDigestForHybridDelivery(digest, tailBudget)

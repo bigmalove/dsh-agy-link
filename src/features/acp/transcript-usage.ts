@@ -226,3 +226,21 @@ export function flushTranscriptUsageSamples(
   }
   return samples.length
 }
+
+/**
+ * Flush transcript usage after real model content arrived, retrying briefly:
+ * the tailer may not have seen the file's last write yet, and a turn that
+ * ended right after its first tokens used to report no usage at all.
+ * `flushedAfterContent` is read once by the caller (stable within the loop).
+ */
+export async function settleUsageAfterContent(
+  tailer: { hasFile(): boolean },
+  flushedAfterContent: boolean,
+  flush: () => void,
+): Promise<void> {
+  flush()
+  for (let attempt = 0; !flushedAfterContent && attempt < (tailer.hasFile() ? 10 : 3); attempt++) {
+    await new Promise((r) => setTimeout(r, 50))
+    flush()
+  }
+}

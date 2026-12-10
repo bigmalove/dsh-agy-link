@@ -27,16 +27,17 @@ import { buildAgyArgs, resolveAttemptOverrides, waitForRunSettle, type AttemptDe
 import { runAgyAttempt } from '../provider/attempt-outcome.ts'
 export { STATUS_NOTICE_BLOCK_INDEX, StatusNoticeBlock, awaitWithNotices } from '../provider/notices.ts'
 export { AGY_PROMPT_SAFE_BYTES, AGY_SINGLE_MESSAGE_MAX_BYTES, buildDigest, collectUnsentImageRefs, elideMiddle, isRealUserMessage, isSyntheticHarnessMessage, latestUserMessageAny, latestUserTaskText, utf8Bytes } from '../provider/prompt-text.ts'
-import { Err, routingPoolSharesSingleEgress, PROVIDER_ID, type PluginConfig, type RouteTier } from '../common/types.ts'
+import { Err, PROVIDER_ID, type PluginConfig, type RouteTier } from '../common/types.ts'
 import { isAgyLinkNoticeSource } from '../common/agy-link-source.ts'
 import { ActiveRunTracker, type LiveSessionAccount } from './active-runs.ts'
 import type { RunRecording } from './recording.ts'
 import { findEntry, resolveModelSlug } from './models.ts'
-import { detectSystemProxy } from './wincred.ts'
 import { classifyPlanToolContinuation, isGoalToolContinuation, isPlanMode, resolveGoalContext } from './dsh-goal.ts'
 import { classifyAskToolContinuation } from './dsh-ask.ts'
 import { resolveBridgeToolSupport } from './host-tools.ts'
 import type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
+import { buildAttemptDeps } from './attempt-wiring.ts'
+import { adapterModelDeps, poolSharesSingleEgress, wantsHostToolProtocol } from './adapter-egress.ts'
 export type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export { parseEffortUnsupported, parseModelNotRecognized } from '../provider/effort-policy.ts'
 import { detectContinuation } from '../provider/continuation.ts'
@@ -118,23 +119,12 @@ export class AgyAdapter extends LlmAdapter {
     this.failover.clearNetworkStreak(sessionKey)
   }
 
-  /**
-   * Whether every enabled account leaves through the same proxy.
-   *
-   * A shared egress makes a transport failure a property of the machine's
-   * network, not of the account: rotating the sticky pointer repoints the
-   * session for nothing and spends the rotation budget a real quota or
-   * eligibility hop needs (live 2026-10-21: one flapping proxy produced EOFs
-   * on every account and the turn still rotated the pool).
-   */
+  /** Whether every enabled account leaves through the same proxy (see adapter-egress.ts). */
   private sharesSingleEgress(): boolean {
-    const cfg = this.deps.getConfig()
-    return routingPoolSharesSingleEgress({
-      authMode: cfg.authMode,
+    return poolSharesSingleEgress({
+      cfg: this.deps.getConfig(),
       accounts: this.deps.pool?.getAccounts() ?? [],
       ...(this.deps.geminiKeys ? { keys: this.deps.geminiKeys.getPool().keys } : {}),
-      globalProxy: (cfg.proxyUrl ?? '').trim() || (detectSystemProxy() ?? ''),
-      geminiBaseUrl: cfg.geminiBaseUrl,
     })
   }
 
@@ -163,14 +153,14 @@ export class AgyAdapter extends LlmAdapter {
   }
 
   private modelDeps(): ModelResolutionDeps {
-    return {
+    return adapterModelDeps({
       catalog: this.deps.catalog,
-      pool: this.deps.pool,
+      ...(this.deps.pool === undefined ? {} : { pool: this.deps.pool }),
       ...(this.deps.geminiKeys === undefined ? {} : { geminiKeys: this.deps.geminiKeys }),
       getConfig: () => this.deps.getConfig(),
       isEffortUnsupported: (model: string) => this.isEffortUnsupported(model),
       warnOnce: (key: string, msg: string) => this.warnOnce(key, msg),
-    }
+    })
   }
 
   override async listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
@@ -212,7 +202,7 @@ export class AgyAdapter extends LlmAdapter {
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let effective = options as AgyGenerateOptions
-    const wantHostTools = needsHostToolProtocol(effective)
+    const wantHostTools = wantsHostToolProtocol(effective)
     if ((this.deps.getConfig().mcpBridge || wantHostTools) && this.deps.waitForBridgeReady) await this.deps.waitForBridgeReady(effective.signal, wantHostTools)
     if (effective.purpose === 'compaction' && effective.sessionId !== undefined && this.deps.sessionPendingModel) {
       const pending = this.deps.sessionPendingModel(String(effective.sessionId))
@@ -223,7 +213,7 @@ export class AgyAdapter extends LlmAdapter {
     yield* streamWithEffortRetry({
       streamAttempt: (opts, suppressEffort) => {
         const cfg = this.deps.getConfig()
-        return withBridgeStep((cfg.mcpBridge || needsHostToolProtocol(opts)) ? this.deps.enterBridgeStep?.(opts) : undefined,
+        return withBridgeStep((cfg.mcpBridge || wantsHostToolProtocol(opts)) ? this.deps.enterBridgeStep?.(opts) : undefined,
           lease => this.streamAttempt(opts, cfg, suppressEffort, lease))
       },
       learnEffortUnsupported: (model) => this.learnEffortUnsupported(model),
@@ -443,7 +433,23 @@ export class AgyAdapter extends LlmAdapter {
       // aborting the run that produced it (issue #205).
       const lifecycleHop = !hasNewHumanTask(messages)
       const samePrompt = prevPrompt !== undefined && (prevPrompt.prompt === identity || lifecycleHop)
-      if (runLive && samePrompt) {
+      if (runLive && samePrompt && liveRun.hasHostHandoff) {
+        // A host-tool handoff (DSHT `submit_story`) ENDS the agy turn by design:
+        // the handoff event already closed it and the post-handoff cancel may
+        // still be in flight. Re-driving the cut span would replay the tool
+        // call, and BUSY would drop the tool_result DSH is handing back — so
+        // wait for the old run and let a NEW turn carry that result.
+        const exited = await waitForRunSettle(liveRun, 1_500)
+        if (!exited) {
+          this.warnOnce(
+            'handoff-settle:' + sessionKey,
+            'the post-handoff agy run did not exit within 1.5s — aborting it before sending the tool result',
+          )
+          liveRun.markAbortRequested()
+          liveRun.requestAbort?.()
+          await waitForRunSettle(liveRun, 1_500)
+        }
+      } else if (runLive && samePrompt) {
         // Rescue an identical prompt if the live run already cut a span instead of failing BUSY.
         const rescueFrom = liveRun.lastCutIndex !== null ? liveRun.lastCutIndex + 1 : null
         if (rescueFrom !== null) {
@@ -535,35 +541,22 @@ export class AgyAdapter extends LlmAdapter {
       if (!isWakeNotice) this.deps.backgroundObserver?.onHumanTurn?.(sessionKey)
       this.deps.backgroundObserver?.onAttemptStart?.(sessionKey)
     }
-    const attemptDeps: AttemptDeps = {
-      acquire: (signal?: AbortSignal) => this.deps.acquire(signal),
-      pool: this.deps.pool, runs: this.deps.runs, store: this.deps.store, log: this.deps.log,
-      onParser: this.deps.onParser, onRun: this.deps.onRun,
-      ...(this.deps.geminiKeys === undefined ? {} : { geminiKeys: this.deps.geminiKeys }),
-      ...(this.deps.onAccountUsed === undefined ? {} : { onAccountUsed: this.deps.onAccountUsed }),
-      ...(this.deps.ensureFreshToken === undefined ? {} : { ensureFreshToken: this.deps.ensureFreshToken }),
-      clearInFlightPrompt: (key: string, p: string) => this.clearInFlightPrompt(key, p),
-      ...this.activeRuns.attemptHooks(),
-      noteNetworkFailure: (key: string) => this.noteNetworkFailure(key),
-      clearNetworkStreak: (key: string) => this.clearNetworkStreak(key),
-      dropFailoverBudget: (key: string) => this.failover.dropBudget(key),
-      clearRateLimitFailover: (key: string) => this.failover.clearRateLimit(key),
+    const attemptDeps: AttemptDeps = buildAttemptDeps({
+      deps: this.deps,
+      activeRuns: this.activeRuns,
+      lastAccountSpawnTime: this.lastAccountSpawnTime,
+      minSpawnIntervalMs: this.minSpawnIntervalMs,
+      spawnLimiter: this.spawnLimiter,
+      clearInFlightPrompt: (key, p) => this.clearInFlightPrompt(key, p),
+      noteNetworkFailure: (key) => this.noteNetworkFailure(key),
+      clearNetworkStreak: (key) => this.clearNetworkStreak(key),
+      dropFailoverBudget: (key) => this.failover.dropBudget(key),
+      clearRateLimitFailover: (key) => this.failover.clearRateLimit(key),
       sharesSingleEgress: () => this.sharesSingleEgress(),
-      lastAccountSpawnTime: this.lastAccountSpawnTime, minSpawnIntervalMs: this.minSpawnIntervalMs, spawnLimiter: this.spawnLimiter,
-      ...(this.deps.runAcp === undefined ? {} : { runAcp: this.deps.runAcp }),
-      ...(this.deps.bindBridgeRoute === undefined ? {} : { bindBridgeRoute: this.deps.bindBridgeRoute }),
-      ...(this.deps.agyVersion === undefined ? {} : { agyVersion: this.deps.agyVersion }),
-      ...(this.deps.resolveAgyVersion === undefined ? {} : { resolveAgyVersion: this.deps.resolveAgyVersion }),
-      ...(this.deps.backgroundObserver === undefined ? {} : { backgroundObserver: this.deps.backgroundObserver }),
-      ...(this.deps.appendAcpNotice === undefined ? {} : { appendAcpNotice: this.deps.appendAcpNotice }),
-      ...(this.deps.noteAcpReport === undefined ? {} : { noteAcpReport: this.deps.noteAcpReport }),
-      ...(this.deps.reinstallCredentialSlot === undefined ? {} : { reinstallCredentialSlot: this.deps.reinstallCredentialSlot }),
-      ...(this.deps.hasPendingHumanSteer === undefined ? {} : { hasPendingHumanSteer: this.deps.hasPendingHumanSteer }),
-      ...(this.deps.subscribeHumanSteer === undefined ? {} : { subscribeHumanSteer: this.deps.subscribeHumanSteer }),
-    }
+    })
     const attemptInput: AttemptInput = {
       bridgeRoute: lease?.bind(JSON.stringify([account?.id, permissionMode, options.agyTransport ?? cfg.transport, options.agySandbox ?? cfg.sandbox, options.agyAgent ?? cfg.agent, cfg.mcpBridgeScope, cfg.mcpToolAllowlist])),
-      ...(hostToolMode ? { forceAcpMcpBridge: true } : {}),
+      ...(hostToolMode ? { forceAcpMcpBridge: true, hostToolMode: true } : {}),
       askBridge: !isAux && cfg.askQuestionBridge ? (this.deps.getAskBridge?.() ?? null) : null,
       cfg, bin, permissionMode: agyPermissionMode, sessionKey, workspaceRoot, isAux,
       isBackgroundAux: isCompaction || isTitle || isReview || isCustomAux,

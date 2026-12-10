@@ -168,7 +168,7 @@ export async function startAttemptProcess(
     })
     spawned = true
     recorder.attachProcess(proc)
-    if (!input.isAux && sessionKey !== '') {
+    if (sessionKey !== '' && (!input.isAux || input.hostToolMode === true)) {
       recorder.rec.requestAbort = () => proc.kill('abort')
       deps.registerActiveRun(sessionKey, recorder.rec)
     }

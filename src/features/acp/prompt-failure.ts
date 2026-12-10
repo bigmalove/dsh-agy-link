@@ -87,6 +87,35 @@ function joinUniqueErrParts(parts: readonly (string | undefined)[]): string {
   return out.join(' ')
 }
 
+/**
+ * Outcome for a cancelled ACP turn.
+ *
+ * A host-tool handoff (DSHT `submit_story`) ends its turn on purpose: the
+ * post-handoff cancel is the expected shutdown, not an abort. Settle it like
+ * the CLI path — no failure, no `binding.interrupted` — instead of turning an
+ * empty result envelope into an error.
+ */
+export function cancelledAcpOutcome(input: {
+  hasHostHandoff: boolean
+  startedAt: number
+  stderr: string
+  cooledInLiveFamilies: AcpPromptOutcome['cooledInLiveFamilies']
+  resolvedInTurn?: ResolvedBackgroundWork
+  releaseHoldPin?: () => void
+}): AcpPromptOutcome {
+  const extras = {
+    ...(input.resolvedInTurn !== undefined ? { resolvedInTurn: input.resolvedInTurn } : {}),
+    ...(input.releaseHoldPin !== undefined ? { releaseHoldPin: input.releaseHoldPin } : {}),
+  }
+  if (input.hasHostHandoff) {
+    return buildAcpPromptOutcome(null, input.startedAt, input.stderr, input.cooledInLiveFamilies, extras)
+  }
+  return buildAcpPromptOutcome(
+    { kind: 'aborted', code: Err.AGY_ERROR, message: 'ACP prompt cancelled' },
+    input.startedAt, input.stderr, input.cooledInLiveFamilies, extras,
+  )
+}
+
 /** Turn one thrown prompt error into the attempt outcome the pool understands. */
 export function buildPromptFailure(opts: PromptFailureInput): AcpPromptOutcome {
   const { cfg, deps, input, rec, stderrText: errText, logText, quotaFailover: liveQf } = opts

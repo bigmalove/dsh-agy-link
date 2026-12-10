@@ -158,7 +158,15 @@ export function startMcpBridge(opts: {
           sendJson(res, 503, { error: 'tools service unavailable' })
           return
         }
-        const baseSchemas = step ? resolveStepSchemas(step, svc) : (noStep ? [] : svc.schemas(await resolveSessionAgent(req)))
+        const stepSchemas = step ? resolveStepSchemas(step, svc) : []
+        // A standalone lease (aux host-tool call) advertises ONLY its handoff
+        // tools: everything else would be denied by /call, so listing it would
+        // only invite a call the step can never satisfy.
+        const baseSchemas = step
+          ? (step.standalone === true
+              ? stepSchemas.filter((tool) => step?.handoffTools?.has(tool.name) === true)
+              : stepSchemas)
+          : (noStep ? [] : svc.schemas(await resolveSessionAgent(req)))
         const schemas = projectMcpAskSchemas(baseSchemas, canDirectAsk(), !noStep)
         const allows = toolPolicy()
         const rawTools = projectBridgeTools(schemas, name => allows(name) && (name !== 'run_code' || !!step), toolNameBudget(mcpServerKey((server.address() as { port?: number } | null)?.port ?? 0)))
@@ -214,6 +222,13 @@ export function startMcpBridge(opts: {
         if (dshName === '' || INTERNAL_TOOL_NAMES.has(dshName) || (dshName === 'run_code' && !step)) {
           sendJson(res, 400, { error: 'bad tool name' })
           return;
+        }
+        // A standalone lease (aux host-tool call) exposes ONLY its handoff
+        // tools: `/tools` advertised exactly those, so anything else is a
+        // request this step was never allowed to make.
+        if (step?.standalone === true && step.handoffTools?.has(dshName) !== true) {
+          sendJson(res, 403, { error: 'tool unavailable for this session step' })
+          return
         }
         const directAsk = dshName === ASK_USER_QUESTION_TOOL_NAME && canDirectAsk() ? opts.userQuestions?.() : undefined
         const stepSchemas = step ? resolveStepSchemas(step, svc) : []
@@ -290,7 +305,12 @@ export function startMcpBridge(opts: {
             const sessionId = typeof agentSessionId === 'string' && agentSessionId !== ''
               ? agentSessionId
               : String(req.headers['x-dsh-session'] ?? '')
-            if (opts.onHostHandoff({ sessionId, dshName, callId, args: parsed.arguments ?? {} })) {
+            // A handoff call needs its OWN id space: `agy-mcp-*` is the
+            // out-of-band dispatch id, and the DSH lifecycle hop that carries
+            // the tool_result back must recognise the handoff ones
+            // (`agytc-bridge-handoff-*`) so the result is never dropped.
+            const handoffCallId = 'agytc-bridge-handoff-' + randomUUID()
+            if (opts.onHostHandoff({ sessionId, dshName, callId: handoffCallId, args: parsed.arguments ?? {} })) {
               audit('handoff -> dsh')
               sendJson(res, 200, { ok: true, text: HOST_HANDOFF_RECEIPT })
               return

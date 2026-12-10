@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
+import { isGeminiKeyAccountId } from '../common/pool-types.ts'
 
 export interface SessionBinding {
   conversationId: string
@@ -58,6 +59,84 @@ export interface SessionBinding {
 
 /** Keep the binding file small; the oldest ids are dropped first. */
 export const SENT_IMAGE_IDS_MAX = 64
+
+/**
+ * Separator between the REAL host session id and a lineage/branch label.
+ *
+ * `#lin:` — never `:` — because account-scoped keys already use `:` and a
+ * lineage label that itself looks like an account id must never be pruned as
+ * one (`session#lin:v2:acc_1` vs `session:acc_1`).
+ */
+export const LINEAGE_KEY_MARKER = '#lin:'
+
+/** True for a routing account id: a pool account (`acc_*` / `acc_primary`) or a Gemini key. */
+export function isPoolAccountId(id: string): boolean {
+  return id !== '' && (isGeminiKeyAccountId(id) || /^acc_[A-Za-z0-9_]+$/.test(id))
+}
+
+/**
+ * The account id a binding key is scoped to, or null when the key is not
+ * `<base>:<accountId>`.
+ *
+ * Only real account ids count (see `isPoolAccountId`): a lineage label or any
+ * other colon-bearing sub-key must never be mistaken for an account, which is
+ * how `pruneDeletedSessionBindings` used to delete unrelated bindings.
+ */
+export function accountIdSuffixOf(key: string, base: string): string | null {
+  if (base === '' || !key.startsWith(base + ':')) return null
+  const suffix = key.slice(base.length + 1)
+  return isPoolAccountId(suffix) ? suffix : null
+}
+
+/**
+ * The account id bound for `sessionKey` (bare, `#tsl`, or `#lin:<label>`), or
+ * null when the key belongs to something else.
+ */
+export function accountIdForSessionKey(key: string, sessionKey: string): string | null {
+  if (sessionKey === '') return null
+  const direct = accountIdSuffixOf(key, sessionKey)
+  if (direct !== null) return direct
+  const translation = accountIdSuffixOf(key, `${sessionKey}#tsl`)
+  if (translation !== null) return translation
+  const marker = `${sessionKey}${LINEAGE_KEY_MARKER}`
+  if (!key.startsWith(marker)) return null
+  const rest = key.slice(marker.length)
+  const sep = rest.indexOf(':')
+  if (sep <= 0) return null
+  const suffix = rest.slice(sep + 1)
+  return isPoolAccountId(suffix) ? suffix : null
+}
+
+/** Binding base key for one call: `session#lin:<label>` when a lineage is declared. */
+export function lineageBindingKey(sessionKey: string, lineage: string): string {
+  return lineage !== '' && sessionKey !== '' ? `${sessionKey}${LINEAGE_KEY_MARKER}${lineage}` : sessionKey
+}
+
+/** True when the key is any binding of `sessionKey` (bare, account-scoped, or lineage). */
+export function isSessionBindingKey(key: string, sessionKey: string): boolean {
+  if (sessionKey === '') return false
+  return key === sessionKey || key.startsWith(sessionKey + ':') || key.startsWith(`${sessionKey}${LINEAGE_KEY_MARKER}`)
+}
+
+/**
+ * Drop every binding of `sessionKey` except `keep` (used when a stale lineage
+ * is replaced and when a compaction invalidates the conversation).
+ */
+export function purgeSessionBindingKeys(
+  store: { all(): Readonly<Record<string, unknown>>; delete(key: string): void },
+  sessionKey: string,
+  keep?: string,
+): string[] {
+  const removed: string[] = []
+  if (sessionKey === '') return removed
+  for (const key of Object.keys(store.all())) {
+    if (key === keep) continue
+    if (!isSessionBindingKey(key, sessionKey)) continue
+    store.delete(key)
+    removed.push(key)
+  }
+  return removed
+}
 
 export class SessionStore {
   private data: Record<string, SessionBinding> = {};

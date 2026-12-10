@@ -30,7 +30,7 @@ import { AcpSessionHandoffError } from './session-handoff.ts'
 import type { AcpProcess } from './client.ts'
 import type { AcpSessionPool } from './pool.ts'
 import type { AcpStdioMcpServer } from './session-ops.ts'
-import { buildEmptyAcpTurnMessage, buildPromptFailure } from './prompt-failure.ts'
+import { buildEmptyAcpTurnMessage, buildPromptFailure, cancelledAcpOutcome } from './prompt-failure.ts'
 import { acpPromptResultToAgyEvent, acpUpdateToAgyEvents, createAcpStreamState } from './protocol.ts'
 import { rebuildAcpSession } from './rebuild.ts'
 import {
@@ -40,7 +40,7 @@ import {
 } from './settle.ts'
 export { isAgyFailureBanner, shouldSelfHealAcpResult } from './settle.ts'
 import { AcpAsyncHoldTracker, holdAcpAsyncTurnIfNeeded } from './bg-hold.ts'
-import { AcpTranscriptUsageTailer, flushTranscriptUsageSamples } from './transcript-usage.ts'
+import { AcpTranscriptUsageTailer, flushTranscriptUsageSamples, settleUsageAfterContent } from './transcript-usage.ts'
 import { reportAcpCacheTurn } from './cache-turn.ts'
 import { bindAcpPermissionBridge, bindInteractiveKeepalive, FIRST_OUTPUT_GATE_MS, firstLine, formatScheduleReleaseNotice, loadInlineAcpImages, maybeWarnRestrictedSubagent, mergeAddDirs, resolveAcpPromptBudgets } from './turn-format.ts'
 import { createBackgroundWaitMonitor, persistInterimAcpBinding } from './bg-wait-notice.ts'
@@ -282,11 +282,7 @@ async function runAcpPrompt(opts: {
       if (liveQf !== null) throw new Error(liveQf.rawErrorText)
     }
     if (usageTailer && !input.signal?.aborted && !isCancelled()) {
-      flushTranscriptUsage()
-      for (let attempt = 0; !flushedAfterContent && attempt < (usageTailer.hasFile() ? 10 : 3); attempt++) {
-        await new Promise((r) => setTimeout(r, 50))
-        flushTranscriptUsage()
-      }
+      await settleUsageAfterContent(usageTailer, flushedAfterContent, flushTranscriptUsage)
     }
     const canRetryTurn = () => !input.isAux && !input.signal?.aborted && !quotaCancelled && !isCancelled() && result._agyScheduleRelease !== true
     const readFlags = (): AcpPromptFlags => ({ sawText, sawThinking, sawTools, sawRealOutput, trailingSawText, trailingSawThinking })
@@ -324,7 +320,11 @@ async function runAcpPrompt(opts: {
     if (quotaBanner !== undefined) throw new Error(quotaBanner)
     const resolvedInTurn = holdTracker?.getResolvedWork()
     if (!quotaCancelled && isCancelled()) {
-      return buildAcpPromptOutcome({ kind: 'aborted', code: Err.AGY_ERROR, message: 'ACP prompt cancelled' }, startedAt, roundStderr(), quotaCtrl.cooledFamilies(), { ...(resolvedInTurn ? { resolvedInTurn } : {}), ...(releaseHoldPin ? { releaseHoldPin } : {}) })
+      return cancelledAcpOutcome({
+        hasHostHandoff: recorder.rec.hasHostHandoff, startedAt, stderr: roundStderr(),
+        cooledInLiveFamilies: quotaCtrl.cooledFamilies(),
+        ...(resolvedInTurn ? { resolvedInTurn } : {}), ...(releaseHoldPin ? { releaseHoldPin } : {}),
+      })
     }
     if (resEv.kind === 'result' && !resEv.ok && (resEv.response === '' || isNonConsumableResultError(resEv.ok, resEv.error, resEv.response))) {
       throw new Error(resEv.error ?? 'ACP prompt returned error without response')
@@ -564,7 +564,9 @@ export async function runAcpAttempt(
     recorder.setTrackerSession?.(input.sessionKey)
     recorder.streamCid = sid
     recorder.rec.requestAbort = () => { recorder.rec.markAbortRequested(); proc.cancelSession(sid) }
-    if (!input.isAux && sessionKey !== '') deps.registerActiveRun(sessionKey, recorder.rec)
+    // An aux host-tool call (DSHT `callModel({ tools, onToolCall })`) publishes
+    // its run too: the bridge resolves the handoff by the real session id.
+    if (sessionKey !== '' && (!input.isAux || input.hostToolMode === true)) deps.registerActiveRun(sessionKey, recorder.rec)
     // Fallback path returns `null` keeping the slot held so CLI -p re-runs on the same account.
     handoff = slot.armHandoff()
 

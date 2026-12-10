@@ -11,7 +11,12 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
 import type { PluginConfig } from '../common/types.ts'
-import type { SessionBinding, SessionStore } from '../host/sessions.ts'
+import {
+  accountIdSuffixOf,
+  purgeSessionBindingKeys,
+  type SessionBinding,
+  type SessionStore,
+} from '../host/sessions.ts'
 import type { ImageRefLike } from '../host/media.ts'
 import { resolveModelSlug } from '../host/models.ts'
 import type { CallContext } from './call-context.ts'
@@ -86,6 +91,10 @@ export interface ResolveBindingInput {
   messages: readonly Message[]
   lastAssistantIdx: number
   deps: PromptPlanDeps
+  /** Declared conversation branch/generation label (see `agySessionLineage`). */
+  lineage?: string
+  /** Host asked for no heuristic compaction detection on this call. */
+  disableCompactionDetection?: boolean
 }
 
 /** Flatten one message's blocks to text (compaction-artifact sniffing only). */
@@ -138,8 +147,13 @@ export function compactionSurface(messages: readonly Message[]): CompactionSurfa
  *  - or the message list itself dropped.
  * A growing history never matches any of them, so ordinary turns keep the
  * conversation. Legacy bindings carry neither new watermark and are adopted.
+ *
+ * A host that runs its OWN compaction contract (DSH Tavern's branch
+ * summaries) or an operator debugging a false positive can switch the
+ * heuristic off entirely: `disableHeuristic` or `DSH_AGY_DISABLE_COMPACTION=1`.
  */
-function detectCompaction(binding: SessionBinding, messages: readonly Message[]): boolean {
+function detectCompaction(binding: SessionBinding, messages: readonly Message[], disableHeuristic = false): boolean {
+  if (disableHeuristic || process.env.DSH_AGY_DISABLE_COMPACTION === '1') return false
   const surface = compactionSurface(messages)
   if (binding.lastCompactionKey !== undefined && surface.key !== undefined &&
     binding.lastCompactionKey !== surface.key) return true
@@ -227,12 +241,86 @@ function hasCompactionArtifact(messages: readonly Message[]): boolean {
 }
 
 /**
+ * Drop every binding of `sessionKey` that a NEW lineage must not inherit:
+ * another lineage's keys (`<session>#lin:<other>…`) — except this lineage's own
+ * account-scoped keys (`<bindingKey>:<accountId>`) — plus the bare and
+ * bare-account keys. Translation bindings (`<session>#tsl…`) are a separate
+ * conversation and stay.
+ *
+ * Deleting in process (before the new lineage claims a conversation) is what
+ * keeps a late write-back or a fallback lookup from resurrecting the old branch.
+ */
+function clearStaleLineageBindings(store: SessionStore, sessionKey: string, bindingKey: string): void {
+  if (sessionKey === '' || bindingKey === '') return
+  const ownPrefix = `${bindingKey}:`
+  for (const key of Object.keys(store.all())) {
+    if (key === bindingKey || key.startsWith(ownPrefix)) continue
+    if (key.startsWith(`${sessionKey}#lin:`) || key === sessionKey || key.startsWith(`${sessionKey}:`)) {
+      store.delete(key)
+    }
+  }
+}
+
+
+/**
+ * Whether this turn's history shows a REAL compaction, and the notice to show
+ * downstream. Every branch requires a compaction artifact, not just a short
+ * list (issue #275); minor fluctuations (1-2 messages removed by telemetry
+ * filtering) must not invalidate the binding.
+ *
+ * On a hit, every binding of the session is dropped — including the
+ * branch/lineage keys — because the compacted history belongs to none of the
+ * old conversations. No watermark update ever happens on a non-compaction
+ * shrink (issue #273): lowering it pins an oversized conversation forever.
+ */
+function resolveCompactionInvalidation(input: {
+  sessionKey: string
+  sessionAccountKey: string
+  binding: SessionBinding
+  messages: readonly Message[]
+  deps: PromptPlanDeps
+  disableHeuristic: boolean
+}): CompactionNotice | undefined {
+  const { sessionKey, sessionAccountKey, binding, messages, deps } = input
+  const lastCompactedAt = sessionKey ? deps.recentlyCompactedSessions.get(sessionKey) : undefined
+  const now = Date.now()
+  const isCompacted = hasCompactionArtifact(messages) &&
+    (!lastCompactedAt || now - lastCompactedAt > 60_000) &&
+    detectCompaction(binding, messages, input.disableHeuristic)
+  if (!isCompacted) return undefined
+  const beforeTokens = typeof binding.lastInputTokens === 'number' && binding.lastInputTokens > 0
+    ? binding.lastInputTokens
+    : Math.round(binding.lastMessageCount * 750)
+  const items = Math.max(1, binding.lastMessageCount - messages.length)
+  const extractedSummary = extractCompactedSummary(messages)
+  const notice: CompactionNotice = {
+    beforeTokens,
+    afterTokens: 0,
+    items,
+    ...(extractedSummary ? { summary: extractedSummary } : {}),
+  }
+  if (sessionKey) {
+    deps.recentlyCompactedSessions.set(sessionKey, now)
+    if (deps.recentlyCompactedSessions.size > 200) {
+      for (const [k, t] of deps.recentlyCompactedSessions) {
+        if (now - t > 120_000) deps.recentlyCompactedSessions.delete(k)
+      }
+    }
+    purgeSessionBindingKeys(deps.store, sessionKey)
+  } else if (sessionAccountKey !== '') {
+    deps.store.delete(sessionAccountKey)
+  }
+  return notice
+}
+
+/**
  * Look up (or adopt) the agy conversation binding for this session, then apply
  * model-switch and compaction invalidation. Returns the binding to use for
  * prompt assembly plus any compaction notice to surface downstream.
  */
 export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPromptBinding {
   const { cfg, ctx, account, activeModel, currentModel, persistBinding, bindingKey, sessionAccountKey, messages, lastAssistantIdx, deps } = input
+  const lineage = typeof input.lineage === 'string' ? input.lineage : ''
   // Non-persisting calls (aux helpers, one-shot translation) never resume the
   // main agy conversation, so reading or shrinking the main session's binding
   // would slice their prompt to a delta or corrupt the main watermark.
@@ -243,13 +331,27 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
   if (binding === undefined && bindingKey !== '') {
     binding = deps.store.get(bindingKey)
     if (binding === undefined && account === undefined) {
+      // Only a real account suffix counts: `session#lin:v2` or any other
+      // colon-bearing sub-key must never be adopted as this session's binding.
       for (const [k, b] of Object.entries(deps.store.all())) {
-        if (k.startsWith(`${bindingKey}:`)) {
+        if (accountIdSuffixOf(k, bindingKey) !== null) {
           binding = b
           break
         }
       }
     }
+  }
+
+  // Entering a NEW lineage: the previous generation's conversation is not this
+  // branch's, and leaving its keys behind would let a late write-back or a
+  // fallback lookup resurrect it. Purge every stale key of this session in
+  // process before the new lineage claims a conversation:
+  //  - another lineage's keys (`<session>#lin:<other>…`), except this lineage's
+  //    own account-scoped keys (`<bindingKey>:<accountId>`),
+  //  - the bare / bare-account keys of the session (`<session>`, `<session>:<acc>`).
+  // Translation bindings (`<session>#tsl…`) are a separate conversation and stay.
+  if (lineage !== '' && binding === undefined) {
+    clearStaleLineageBindings(deps.store, sessionKey, bindingKey)
   }
 
   if (binding !== undefined && isForeignOneShot(messages, binding)) {
@@ -292,47 +394,15 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
     binding = undefined
   }
 
-  // Compaction detection (ADR-013): If DSH compacted history or cleared earlier
-  // turns, messages.length drops significantly below the recorded watermark.
-  // Invalidate the stale agy conversation binding so a clean agy session is
-  // started and seeded with the compacted summary. Minor fluctuations (e.g.
-  // 1-2 messages removed by telemetry filtering) should NOT invalidate the
-  // binding, but simply update the watermark.
-  const lastCompactedAt = sessionKey ? deps.recentlyCompactedSessions.get(sessionKey) : undefined
-  const now = Date.now()
-  // Every branch requires the artifact, not just a short list (issue #275).
-  const isCompacted = binding !== undefined && hasCompactionArtifact(messages) &&
-    (!lastCompactedAt || now - lastCompactedAt > 60_000) &&
-    detectCompaction(binding, messages)
+  // Compaction detection (ADR-013): a compacted history invalidates the stale
+  // agy conversation so a clean session starts from the compacted summary.
   let compactionNotice: CompactionNotice | undefined = undefined
-  if (persistBinding && binding !== undefined && isCompacted) {
-    const beforeTokens = typeof binding.lastInputTokens === 'number' && binding.lastInputTokens > 0
-      ? binding.lastInputTokens
-      : Math.round(binding.lastMessageCount * 750)
-    const items = Math.max(1, binding.lastMessageCount - messages.length)
-    const extractedSummary = extractCompactedSummary(messages)
-    compactionNotice = {
-      beforeTokens,
-      afterTokens: 0,
-      items,
-      ...(extractedSummary ? { summary: extractedSummary } : {}),
-    }
-    if (sessionKey) {
-      deps.recentlyCompactedSessions.set(sessionKey, now)
-      if (deps.recentlyCompactedSessions.size > 200) {
-        for (const [k, t] of deps.recentlyCompactedSessions) {
-          if (now - t > 120_000) deps.recentlyCompactedSessions.delete(k)
-        }
-      }
-      for (const k of Object.keys(deps.store.all())) {
-        if (k === sessionKey || k.startsWith(sessionKey + ':')) {
-          deps.store.delete(k)
-        }
-      }
-    } else if (sessionAccountKey !== '') {
-      deps.store.delete(sessionAccountKey)
-    }
-    binding = undefined
+  if (persistBinding && binding !== undefined) {
+    compactionNotice = resolveCompactionInvalidation({
+      sessionKey, sessionAccountKey, binding, messages, deps,
+      disableHeuristic: input.disableCompactionDetection === true,
+    })
+    if (compactionNotice !== undefined) binding = undefined
   }
   if (persistBinding && binding !== undefined && detectHistoryMutation(binding, messages)) {
     if (sessionAccountKey !== '') deps.store.delete(sessionAccountKey)

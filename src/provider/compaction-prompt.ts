@@ -116,11 +116,32 @@ function packAnchorAndRecent(entries: readonly FormattedEntry[], byteBudget: num
   return parts.join('\n\n')
 }
 
-export function buildCompactionPrompt(messages: readonly Message[], maxChars: number, maxBytes: number = AGY_PROMPT_SAFE_BYTES): string {
-  const fixedBytes = utf8Bytes(COMPACTION_HEADER) + utf8Bytes(COMPACTION_FOOTER) + FOOTER_MARGIN_BYTES
-  const byteBudget = Math.max(0, maxBytes - fixedBytes)
+export interface CompactionPromptOptions {
+  /**
+   * Keep the host's own compaction instructions verbatim. The English
+   * summarizer header/footer are omitted (DSH Tavern already sends a Chinese
+   * compaction system prompt), while the full flatten budget, tool-result
+   * elision and the 8:2 middle packing still apply.
+   */
+  preserveHostPrompt?: boolean
+}
+
+export function buildCompactionPrompt(
+  messages: readonly Message[],
+  maxChars: number,
+  maxBytes: number = AGY_PROMPT_SAFE_BYTES,
+  opts: CompactionPromptOptions = {},
+): string {
   const charBudget = maxChars > 0 ? maxChars : 800_000
   const entries = formatCompactionEntries(messages)
+  if (opts.preserveHostPrompt === true) {
+    // Whole budget for the history body: nothing is reserved for our own
+    // framing because there is none.
+    const body = packAnchorAndRecent(entries, Math.max(0, maxBytes), charBudget)
+    return body
+  }
+  const fixedBytes = utf8Bytes(COMPACTION_HEADER) + utf8Bytes(COMPACTION_FOOTER) + FOOTER_MARGIN_BYTES
+  const byteBudget = Math.max(0, maxBytes - fixedBytes)
   const body = packAnchorAndRecent(entries, byteBudget, charBudget)
   return COMPACTION_HEADER + body + COMPACTION_FOOTER
 }

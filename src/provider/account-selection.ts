@@ -19,7 +19,7 @@ import { resolveWaterfallRoute, type BankedResetHint, type WaterfallRouteDecisio
 import { buildGeminiKeyAccount } from '../host/gemini-key-store.ts'
 import { readGeminiKeyPoolSnapshot, type GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
-import type { SessionStore } from '../host/sessions.ts'
+import { accountIdForSessionKey, type SessionStore } from '../host/sessions.ts'
 import {
   PREFERRED_CLAUDE,
   PREFERRED_GEMINI_ARGON,
@@ -65,15 +65,20 @@ export interface AccountSelectionResult {
   effectiveCfg?: PluginConfig
 }
 
-/** Drop bindings under `sessionKey:` whose account/key no longer exists. */
-function pruneDeletedSessionBindings(deps: AccountSelectionDeps, sessionKey: string): void {
+/**
+ * Drop bindings of `sessionKey` whose account/key no longer exists.
+ *
+ * Only a real account suffix counts (`acc_*`, `gemini_key*`): a lineage key such
+ * as `session#lin:v2` — or any other colon-bearing sub-key — is never an
+ * account and must never be pruned as one.
+ */
+export function pruneDeletedSessionBindings(deps: AccountSelectionDeps, sessionKey: string): void {
   const pool = deps.pool
   if (pool === undefined || sessionKey === '') return
   const keyPool = deps.geminiKeys ?? null
-  const prefix = `${sessionKey}:`
   for (const k of Object.keys(deps.store.all())) {
-    if (!k.startsWith(prefix)) continue
-    const targetId = k.slice(prefix.length)
+    const targetId = accountIdForSessionKey(k, sessionKey)
+    if (targetId === null) continue
     if (isGeminiKeyAccountId(targetId)) {
       const hasKey = keyPool ? keyPool.getKeyByAccountId(targetId) !== undefined : readGeminiKeyPoolSnapshot().keys.some((g) => g.id === targetId || `gemini_key:${g.id}` === targetId)
       if (!hasKey) deps.store.delete(k)
@@ -83,7 +88,15 @@ function pruneDeletedSessionBindings(deps: AccountSelectionDeps, sessionKey: str
   }
 }
 
-/** Check whether the session's last-used account for THIS family is still the active account. */
+/**
+ * Check whether the session's last-used account for THIS family is still the
+ * active account.
+ *
+ * Accepts every key shape the session may be bound under: the exact
+ * `<sessionKey>:<account>` rows, the translation rows, and the branch/lineage
+ * rows (`<sessionKey>#lin:<label>:<account>`) — after a lineage upgrade the
+ * status bar must still name the account that is really serving the session.
+ */
 export function stickyAccount(
   deps: AccountSelectionDeps,
   family: ModelFamily,
@@ -94,12 +107,12 @@ export function stickyAccount(
   if (pool === undefined || sessionKey === '') return undefined
   const poolData = pool.getPoolData()
   const familyPinAt = Math.max(poolData.manualPinAt ?? 0, poolData.manualPinAtByFamily?.[family] ?? 0)
-  const prefix = `${sessionKey}:`
   let mostRecent: ManagedAccount | undefined
   let latestUpdated = -1
   for (const [k, b] of Object.entries(deps.store.all())) {
-    if (!k.startsWith(prefix)) continue
-    const boundAcc = pool.getAccount(k.slice(prefix.length))
+    const boundId = accountIdForSessionKey(k, sessionKey)
+    if (boundId === null) continue
+    const boundAcc = pool.getAccount(boundId)
     if (boundAcc === undefined) {
       deps.store.delete(k)
       continue

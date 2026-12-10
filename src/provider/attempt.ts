@@ -158,6 +158,12 @@ export interface AttemptInput {
   bridgeRoute?: string
   /** Inject the loopback MCP bridge into this ACP session even when global `mcpBridge` is false. */
   forceAcpMcpBridge?: boolean
+  /**
+   * This attempt runs a host-tool protocol step (chat OR an aux call that opted
+   * in with `agyEnableAuxTools`). An aux handoff run must be visible in
+   * `activeRuns` so `dispatchHostToolHandoff` can find it.
+   */
+  hostToolMode?: boolean
   askBridge?: { url: string; token: string } | null
   cfg: PluginConfig
   bin: string

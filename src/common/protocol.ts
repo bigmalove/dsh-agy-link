@@ -70,4 +70,23 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
   toolChoice?: unknown
   /** Host tool names that must be handed back to the DSH agent loop instead of executed out-of-band. */
   hostHandoffTools?: readonly string[]
+  /**
+   * Conversation branch/generation label (DSH Tavern story branches). The
+   * binding is stored under `<sessionId>#lin:<label>` while `options.sessionId`
+   * stays the REAL host session id, so `agents.get`, `sessions.get`, `BridgeSteps`
+   * and `activeRuns` all keep resolving the live session.
+   */
+  agySessionLineage?: string
+  /** Turn off the heuristic compaction detector for this call (its own compaction contract). */
+  agyDisableCompactionDetection?: boolean
+  /**
+   * Keep the host's own compaction prompt verbatim: no English summarizer
+   * header/footer is wrapped around it, but the full 800k flatten budget and
+   * tool-result elision still apply.
+   */
+  agyPreserveCompactionPrompt?: boolean
+  /** Never spill context/system digests to `.md` pointer files; inline-trim to the budget. */
+  agyInlineContextOnly?: boolean
+  /** Let an auxiliary call with tools mint a step-scoped standalone host-handoff bridge. */
+  agyEnableAuxTools?: boolean
 }

@@ -82,20 +82,7 @@ export function textOf(m: Message): string {
   return parts.filter((s) => s !== '').join('\n')
 }
 
-export function isForeignAssistant(m: Message, currentConvId?: string): boolean {
-  if (m.role !== 'assistant') return false
-  const src = (m as unknown as ForeignSource).source
-  if (!src || src.provider !== PROVIDER_ID) return true
-  if (currentConvId) {
-    const replayConvId = src.replayState && typeof src.replayState === 'object'
-      ? (src.replayState as { response?: { conversationId?: unknown } }).response?.conversationId
-      : undefined
-    if (typeof replayConvId === 'string' && replayConvId !== '' && replayConvId !== currentConvId) {
-      return true
-    }
-  }
-  return false
-}
+export { DSHT_PROVIDER_ID, isForeignAssistant } from './foreign-assistant.ts'
 
 /**
  * Detect synthetic harness messages injected by DSH.

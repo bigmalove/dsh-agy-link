@@ -31,6 +31,21 @@ function winProcessArgs(): string[] {
   ]
 }
 
+/** The one POSIX `ps` invocation both readers use. */
+const POSIX_PS_ARGS = ['-eo', 'pid=,ppid=,lstart=,command=']
+
+/**
+ * Environment for `ps`: force the C locale.
+ *
+ * `lstart` is rendered in the user's locale (`四 12月 10 09:50:24 2026` under
+ * zh_CN), and the parser only understands the C form (`Wed Dec 10 09:50:24
+ * 2026`). Without this, a non-English machine reports zero processes — which
+ * the stray reaper reads as "nothing to do" and every orphan survives.
+ */
+function posixPsEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: 'C', LANG: 'C' }
+}
+
 /** Parse the shapes `ConvertTo-Json` emits for a CIM DateTime. */
 export function parseCimDate(value: unknown): number {
   if (typeof value !== 'string' || value === '') return 0
@@ -91,9 +106,12 @@ export function readProcessTable(timeoutMs = 8_000): ProcessRow[] {
       })
       return parseWinProcessOutput(out)
     }
-    const out = execFileSync('ps', ['-eo', 'pid=,ppid=,lstart=,command='], {
+    // `lstart` is a HUMAN date: pin the C locale so its shape is the one
+    // `parsePosixProcessOutput` contracts on, whatever the user's locale is.
+    const out = execFileSync('ps', POSIX_PS_ARGS, {
       encoding: 'utf8',
       timeout: timeoutMs,
+      env: posixPsEnv(),
     })
     return parsePosixProcessOutput(out)
   } catch {
@@ -105,9 +123,9 @@ export function readProcessTable(timeoutMs = 8_000): ProcessRow[] {
 export function readProcessTableAsync(timeoutMs = 8_000): Promise<ProcessRow[]> {
   const isWin = process.platform === 'win32'
   const file = isWin ? 'powershell.exe' : 'ps'
-  const args = isWin ? winProcessArgs() : ['-eo', 'pid=,ppid=,lstart=,command=']
+  const args = isWin ? winProcessArgs() : POSIX_PS_ARGS
   return new Promise((resolve) => {
-    execFile(file, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+    execFile(file, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, ...(isWin ? {} : { env: posixPsEnv() }) }, (err, stdout) => {
       if (err) {
         resolve([])
         return

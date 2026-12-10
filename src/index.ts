@@ -511,6 +511,43 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
   const syncMcpBridge = (): void => mcpBridgeLifecycle.sync()
   syncMcpBridge()
 
+  // ---- config hot reload ----
+  // DSHT writes `runtime-overrides.json` from its own settings UI. Our 2 s
+  // config cache (issue #229) hides that write for a moment, and every
+  // service built from the previous snapshot (adapter registration, MCP
+  // bridge, ask bridge, quota poller, tool registration) keeps the old
+  // values until a restart. One event re-reads and re-syncs all of it.
+  ctx.effect(() => {
+    type ReloadListener = () => void
+    const events = ctx as unknown as {
+      on(event: string, listener: ReloadListener, opts?: { global?: boolean }): (() => void) | undefined
+    }
+    const reload = (): void => {
+      try {
+        services.invalidateConfig()
+        syncAdapterRegistration()
+        syncAskTool()
+        syncImageTool()
+        syncMirrorTool()
+        syncMcpBridge()
+        askBridge.sync()
+        quotaPoller.sync()
+        // A scope/allowlist/transport change alters the visible tool surface.
+        bridgeState.bridge?.noteToolsChanged()
+        // Wake parked waterfall waiters and refresh the model picker.
+        services.routingBus?.notify()
+        notifyPicker()
+        log('config reloaded from runtime-overrides.json (no restart needed)')
+      } catch (e) {
+        log('config reload failed: ' + String(e), 'warn')
+      }
+    }
+    const unlisten = events.on('agy-link/reload-config', reload, { global: true })
+    return () => {
+      if (typeof unlisten === 'function') unlisten()
+    }
+  })
+
   ctx.effect(() => {
     return () => {
       // Flip BEFORE tearing down ACP/tools so any trailing tool event flushed
