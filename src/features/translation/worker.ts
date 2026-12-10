@@ -546,13 +546,7 @@ export class TranslationWorkerPool {
     }
     if (looksLikeHardRateLimit(errText) && !isTransientBurstRateLimit(errText)) {
       if (account && pool) {
-        const resetMs = parseResetDurationMs(errText)
-        const resetIso = resetMs ? new Date(this.now() + resetMs).toISOString() : undefined
-        if (isModelScopedQuotaFailure(errText)) pool.advanceAccount(account.id, family, resolvedModel)
-        else pool.recordFailure(account.id, family, errText, resetIso)
-        if (pool.getActiveAccountId(family) === account.id) {
-          pool.advanceAccount(account.id, family, resolvedModel)
-        }
+        pool.advanceAccount(account.id, family, resolvedModel)
       }
       return { ok: false, text: '', code: Err.RATE_LIMIT, error: errText, ...accountPatch, durationMs }
     }

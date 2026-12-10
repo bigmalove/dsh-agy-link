@@ -183,11 +183,15 @@ describe('quota failover alignment across subagents, aux, and tools', () => {
     assert.equal(isQuotaBenched(acc, 'google', now, 'gemini-3.1-flash-image'), false)
   })
 
-  test('3. partial-response hard quota exhaustion stays non-consumable, cools down, and rotates', async () => {
+  test('3. partial-response hard quota exhaustion stays non-consumable, writes no cooldown, and keeps hopping accounts', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-partial-quota-'))
     const prevMode = process.env.FAKE_AGY_MODE
+    const prevInv = process.env.FAKE_AGY_INVOCATION_FILE
+    const invFile = join(root, 'inv.txt')
     try {
       process.env.FAKE_AGY_MODE = 'real-quota-partial'
+      process.env.FAKE_AGY_INVOCATION_FILE = invFile
+      writeFileSync(invFile, '')
       const mapper = new EventMapper({ runId: 'r1', cutOnTool: true })
       const chunks = [
         ...mapper.map({ kind: 'step', stepKey: '1', stepKind: 'text', text: 'partial interim text', fragment: true }, 0),
@@ -209,11 +213,21 @@ describe('quota failover alignment across subagents, aux, and tools', () => {
       const finish = res.chunks[res.chunks.length - 1] as { type: string; reason: { kind: string; failure?: { code: string } } }
       assert.equal(finish.reason.kind, 'error')
       assert.equal(finish.reason.failure?.code, Err.RATE_LIMIT)
-      const cdUntil = primary.cooldowns.google?.cooldownUntil ?? 0
-      assert.ok(cdUntil - Date.now() > 3 * 3600_000, `expected >3h cooldown, got ${cdUntil - Date.now()}`)
-      assert.equal(pool.getPoolData().lastActiveAccountId, second.id)
+      const cdUntil = primary.cooldowns?.google?.cooldownUntil
+      assert.equal(cdUntil, undefined, '429 cooldowns are disabled: no timer is written')
+      assert.equal(pool.getAccount(second.id)?.cooldowns?.google?.cooldownUntil, undefined, 'the peer account is not locked either')
+      assert.equal(pool.isAccountEligible(primary, 'google'), true, 'the exhausted account stays usable for later turns')
+      assert.equal(pool.isAccountEligible(pool.getAccount(second.id)!, 'google'), true)
+      // Rotation still happens: the retry left the refused account and spawned
+      // on the peer (no cooldown is what keeps the pool from shrinking).
+      assert.ok(
+        readFileSync(invFile, 'utf8').split('\n').filter(Boolean).length >= 2,
+        'the turn must retry on another account instead of settling on the first 429',
+      )
     } finally {
       process.env.FAKE_AGY_MODE = prevMode
+      if (prevInv === undefined) delete process.env.FAKE_AGY_INVOCATION_FILE
+      else process.env.FAKE_AGY_INVOCATION_FILE = prevInv
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -425,11 +439,26 @@ describe('quota failover alignment across subagents, aux, and tools', () => {
       assert.equal(res.text, 'There are 2 files, 6 words total.')
       assert.equal(readFileSync(invFile, 'utf8').split('\n').filter(Boolean).length, 2)
       assert.equal(pool.getPoolData().lastActiveAccountId, second.id)
-      assert.ok((pool.getAccounts()[0]!.cooldowns.google?.cooldownUntil ?? 0) > Date.now())
+      const firstAccount = pool.getAccounts()[0]!
+      assert.equal(firstAccount.cooldowns?.google?.cooldownUntil, undefined, '429 cooldowns are disabled: no timer is written')
+      assert.equal(pool.isAccountEligible(firstAccount, 'google'), true, 'a 429 never locks the account out')
 
-      // All accounts exhausted -> fail without spawning as undefined/primary
+      // All accounts exhausted -> fail without spawning as undefined/primary.
+      // Quota-bench (remainingFraction 0 + future reset) is what makes an account
+      // unavailable now that 429 cooldowns are gone.
       process.env.FAKE_AGY_MODE = 'real-quota'
-      pool.recordFailure(second.id, 'google', '429')
+      const benchedUntil = new Date(Date.now() + 3_600_000).toISOString()
+      for (const acc of pool.getAccounts()) {
+        pool.updateAccountQuotas(acc.id, {
+          google: {
+            remainingFraction: 0,
+            resetTime: benchedUntil,
+            weeklyFraction: 0,
+            weeklyResetTime: benchedUntil,
+            updatedAt: Date.now(),
+          },
+        })
+      }
       writeFileSync(invFile, '')
       const noneRes = await runAgyOnce(
         {
@@ -644,7 +673,8 @@ rl.on('close', () => process.exit(0));
       for await (const _ of rec.eventsFrom(0)) { /* drain */ }
       assert.equal(rec.failureInfo?.kind, 'error')
       assert.equal(rec.failureInfo?.code, Err.RATE_LIMIT)
-      assert.ok((primary.cooldowns.google?.cooldownUntil ?? 0) > Date.now() + 3600_000)
+      assert.equal(primary.cooldowns?.google?.cooldownUntil, undefined, '429 cooldowns are disabled: no timer is written')
+      assert.equal(pool.isAccountEligible(primary, 'google'), true, 'the account stays usable')
       assert.equal(pool.getPoolData().lastActiveAccountId, second.id)
     } finally {
       await Promise.all(spawned.map((p) => new Promise<void>((r) => { p.once('exit', () => r()); p.close(); setTimeout(r, 200) })))
@@ -794,16 +824,16 @@ rl.on('close', () => process.exit(0));
       assert.equal(finish1.reason.kind, 'error')
       assert.equal(finish1.reason.failure?.code, Err.RATE_LIMIT)
       assert.equal(span1.some((c) => c.type === 'text-delta'), false, 'must not leak quota banner text before rotating')
-      assert.ok((pool.getAccount(primary.id)?.cooldowns.google?.cooldownUntil ?? 0) > Date.now() + 4 * 3600_000)
+      assert.equal(pool.getAccount(primary.id)?.cooldowns?.google?.cooldownUntil, undefined, '429 cooldowns are disabled: no timer is written')
+      assert.equal(pool.isAccountEligible(pool.getAccount(primary.id)!, 'google'), true, 'the banner refusal leaves the account usable')
       assert.equal(pool.getPoolData().lastActiveAccountId, second.id)
 
       // 2) Immediate empty turn: must NOT return null (CLI fallback on same account), must settle RATE_LIMIT
-      delete primary.cooldowns.google
       const rec2 = await runAcpAttempt(acpPool, deps, baseInput('sess-b-2'), slot)
       assert.ok(rec2, 'must return settled recording instead of falling back to CLI on the same exhausted account')
       for await (const _ of rec2.eventsFrom(0)) { /* drain */ }
       assert.equal(rec2.failureInfo?.code, Err.RATE_LIMIT)
-      assert.ok((pool.getAccount(primary.id)?.cooldowns.google?.cooldownUntil ?? 0) > Date.now() + 4 * 3600_000)
+      assert.equal(pool.getAccount(primary.id)?.cooldowns?.google?.cooldownUntil, undefined, 'still no cooldown after the empty turn')
     } finally {
       await Promise.all(spawned.map((p) => new Promise<void>((r) => { p.once('exit', () => r()); p.close(); setTimeout(r, 200) })))
       acpPool.dispose()

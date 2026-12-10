@@ -16,54 +16,37 @@ export interface CooldownBudget {
 }
 
 /**
- * Absolute expiry for a 429. A server-provided reset (ISO timestamp or a
- * duration inside the message) wins; otherwise exponential backoff.
+ * 429 cooldowns are disabled: always return `now` (0ms penalty).
  */
 export function cooldownUntilFor(
-  budget: CooldownBudget,
-  failures: number,
-  reason: string,
-  serverResetTime?: string,
+  _budget: CooldownBudget,
+  _failures: number,
+  _reason: string,
+  _serverResetTime?: string,
   now = Date.now(),
 ): number {
-  const parsedDuration = parseResetDurationMs(serverResetTime || reason)
-  if (serverResetTime && !parsedDuration) {
-    const parsed = Date.parse(serverResetTime)
-    if (!Number.isNaN(parsed) && parsed > now) return parsed + 10_000
-    return now + Math.min(budget.defaultCooldownMs * failures, budget.maxCooldownMs)
-  }
-  if (parsedDuration && parsedDuration > 0) return now + parsedDuration + 10_000
-  return now + Math.min(budget.defaultCooldownMs * failures, budget.maxCooldownMs)
+  return now
 }
 
-/** Record a 429 that belongs to ONE model's bucket; returns the stored state. */
+/** 429 model-scoped cooldowns are disabled: clear any stale bucket and return null. */
 export function applyModelFailure(
   acc: ManagedAccount,
   model: string,
-  reason: string,
-  serverResetTime: string | undefined,
-  budget: CooldownBudget,
-  now = Date.now(),
+  _reason: string,
+  _serverResetTime: string | undefined,
+  _budget: CooldownBudget,
+  _now = Date.now(),
 ): FamilyCooldownState | null {
   const key = baseModelSlug(model)
-  if (key === '') return null
-  acc.modelCooldowns ??= {}
-  const failures = (acc.modelCooldowns[key]?.consecutiveFailures ?? 0) + 1
-  const next: FamilyCooldownState = {
-    cooldownUntil: cooldownUntilFor(budget, failures, reason, serverResetTime, now),
-    reason,
-    consecutiveFailures: failures,
-    recordedAt: now,
+  if (key !== '' && acc.modelCooldowns?.[key] !== undefined) {
+    delete acc.modelCooldowns[key]
   }
-  acc.modelCooldowns[key] = next
-  return next
+  return null
 }
 
-/** True when this exact model is cooling down (family ignored). */
-export function hasModelCooldown(acc: ManagedAccount, model: string, now = Date.now()): boolean {
-  const key = baseModelSlug(model)
-  const cd = key === '' ? undefined : acc.modelCooldowns?.[key]
-  return Boolean(cd && cd.cooldownUntil > now)
+/** 429 model-scoped cooldowns are disabled: always false. */
+export function hasModelCooldown(_acc: ManagedAccount, _model: string, _now = Date.now()): boolean {
+  return false
 }
 
 /** Clear one model's cooldown; returns true when something changed. */

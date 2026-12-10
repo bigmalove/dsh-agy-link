@@ -71,15 +71,10 @@ export function sharedArgonPeerFamily(
  * when Argon shares the Gemini Models group (`argonSharesGoogleGroup`).
  */
 export function effectiveFamilyCooldown(
-  acc: ManagedAccount | null | undefined,
-  family: ModelFamily,
+  _acc: ManagedAccount | null | undefined,
+  _family: ModelFamily,
 ): FamilyCooldownState | undefined {
-  const direct = acc?.cooldowns?.[family]
-  const peerFam = sharedArgonPeerFamily(acc, family)
-  const peer = peerFam ? acc?.cooldowns?.[peerFam] : undefined
-  if (!direct) return peer
-  if (!peer) return direct
-  return peer.cooldownUntil > direct.cooldownUntil ? peer : direct
+  return undefined
 }
 
 /**
@@ -588,8 +583,8 @@ export function defaultPoolData(): AccountPoolData {
   return {
     version: 1,
     mode: 'sequential',
-    defaultCooldownMs: 15 * 60 * 1000, // 15 minutes (hardened from 10m)
-    maxCooldownMs: 60 * 60 * 1000,    // 60 minutes
+    defaultCooldownMs: 0,
+    maxCooldownMs: 0,
     accounts: [],
   }
 }

@@ -8,7 +8,7 @@
 // tests pin the taxonomy, the live-failover behaviour, and the startup cleanup.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -59,7 +59,7 @@ test('direct tool 429: generate_image is flagged model-scoped, subagent family q
 })
 
 test('live failover: a model-scoped 429 pauses only that model, keeps the turn on the account', () => {
-  const calls = { record: 0, advance: 0, model: 0 }
+  const calls = { record: 0, advance: 0, model: 0, kills: 0 }
   const pool = {
     getAccounts: () => [],
     getAccount: () => undefined,
@@ -75,23 +75,51 @@ test('live failover: a model-scoped 429 pauses only that model, keeps the turn o
     inputFamily: 'google',
     activeModel: 'gemini-4-neon',
     emitNotice: () => undefined,
-    onTriggerKill: () => undefined,
+    onTriggerKill: () => { calls.kills += 1 },
   })
   ctrl.handleQuotaExhausted({ source: 'tool-step', errorText: IMAGE_429, modelScoped: true, model: 'gemini-3.1-flash-image' })
   assert.equal(calls.record, 0, 'no family cooldown for a model-scoped refusal')
   assert.equal(calls.advance, 0, 'the turn must NOT move to another account')
-  assert.equal(calls.model, 1, 'only the image model is paused')
+  assert.equal(calls.model, 0, '429 model cooldowns are gone: not even the image bucket is locked')
+  assert.equal(calls.kills, 0)
+  assert.equal(ctrl.failoverState(), null)
+  assert.equal(ctrl.cooledFamilies().size, 0)
 
+  // A genuine family refusal records no cooldown either, and with no alternative
+  // account the running turn is kept instead of being killed.
   const ctrl2 = createLiveQuotaController({
     pool: pool as never,
     account: { id: 'acc-ele' } as never,
     inputFamily: 'google',
     activeModel: 'gemini-4-neon',
     emitNotice: () => undefined,
-    onTriggerKill: () => undefined,
+    onTriggerKill: () => { calls.kills += 1 },
   })
   ctrl2.handleQuotaExhausted({ source: 'tool-step', errorText: FAMILY_429 })
-  assert.equal(calls.record, 1, 'a genuine family quota refusal still cools down')
+  assert.equal(calls.record, 0, 'a family 429 no longer writes a cooldown')
+  assert.equal(calls.advance, 0)
+  assert.equal(calls.kills, 0, 'no alternative account -> do not kill the running turn')
+  assert.equal(ctrl2.failoverState(), null)
+
+  // With an alternative account available the turn still switches accounts.
+  const altPool = {
+    ...pool,
+    getAccounts: () => [{ id: 'acc-ele' }, { id: 'acc-backup', alias: 'backup' }],
+    isAccountEligibleForModel: () => true,
+    isAccountEligible: () => true,
+  }
+  const ctrl3 = createLiveQuotaController({
+    pool: altPool as never,
+    account: { id: 'acc-ele' } as never,
+    inputFamily: 'google',
+    activeModel: 'gemini-4-neon',
+    emitNotice: () => undefined,
+    onTriggerKill: () => { calls.kills += 1 },
+  })
+  ctrl3.handleQuotaExhausted({ source: 'tool-step', errorText: FAMILY_429 })
+  assert.equal(calls.kills, 1, 'an eligible alternative account still triggers a cross-account switch')
+  assert.notEqual(ctrl3.failoverState(), null)
+  assert.equal(calls.record, 0)
 })
 
 test('live failover: repeated model-scoped 429s never leak into family cooldown or kill the session', () => {
@@ -124,33 +152,48 @@ test('live failover: repeated model-scoped 429s never leak into family cooldown 
     })
   }
   assert.equal(kills, 0, 'repeated model-scoped 429s must never cancel/rotate the session')
-  assert.equal(modelFailures, 1, 'model failure is recorded once per model bucket')
-  assert.equal(notices, 1, 'notice is emitted once per model bucket')
+  assert.equal(modelFailures, 0, '429 model cooldowns are gone: no model bucket is locked')
+  assert.equal(notices, 0)
   assert.equal(familyFailures, 0, 'family cooldown must stay untouched')
   assert.equal(ctrl.cooledFamilies().size, 0, 'family cooled set must not be polluted by a model-scoped refusal')
   assert.equal(ctrl.failoverState(), null)
 
-  // A subsequent genuine family refusal in the same turn still cools and fails over cleanly.
+  // A subsequent genuine family refusal still switches accounts (cooldown-free)
+  // when an alternative is eligible.
   ctrl.handleQuotaExhausted({ source: 'tool-step', errorText: FAMILY_429 })
-  assert.equal(familyFailures, 1)
+  assert.equal(familyFailures, 0)
   assert.equal(kills, 1)
   assert.notEqual(ctrl.failoverState(), null)
 })
 
-test('startup migration: model-scoped cooldowns are released, family cooldowns survive', () => {
+test('startup migration: every persisted 429 cooldown is purged on load, accounts stay usable', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-model-scoped-'))
   try {
     const pool = new AccountPoolManager(dir)
     const acc = pool.getAccounts()[0]!
+    // 429s no longer write cooldowns at all — not family, not model, not credits.
     pool.recordFailure(acc.id, 'google', IMAGE_429)
-    assert.ok(pool.getAccount(acc.id)?.cooldowns?.google, 'precondition: cooldown written')
+    assert.equal(pool.getAccount(acc.id)?.cooldowns?.google, undefined, 'recordFailure writes no cooldown')
+    assert.equal(pool.getAccount(acc.id)?.modelCooldowns, undefined, 'recordModelFailure writes no cooldown')
+    assert.equal(pool.getAccount(acc.id)?.creditsCooldown, undefined)
+    assert.equal(pool.isAccountEligible(pool.getAccount(acc.id)!, 'google'), true, 'account stays usable after a 429')
+
+    // Simulate a pool.json written by an older version that still persisted timers.
+    const file = join(dir, 'pool.json')
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as { accounts: Record<string, unknown>[] }
+    const raw = doc.accounts.find((a) => a.id === acc.id)!
+    const future = Date.now() + 4 * 3_600_000
+    raw.cooldowns = { google: { cooldownUntil: future, reason: IMAGE_429, consecutiveFailures: 1 } }
+    raw.modelCooldowns = { 'gemini-3.1-flash-image': { cooldownUntil: future, reason: IMAGE_429, consecutiveFailures: 1 } }
+    raw.creditsCooldown = { cooldownUntil: future, reason: '429', consecutiveFailures: 1 }
+    writeFileSync(file, JSON.stringify(doc), 'utf8')
 
     const reopened = new AccountPoolManager(dir)
-    assert.equal(reopened.getAccount(acc.id)?.cooldowns?.google, undefined, 'model-scoped cooldown dropped')
-
-    reopened.recordFailure(acc.id, 'google', FAMILY_429)
-    const reopened2 = new AccountPoolManager(dir)
-    assert.ok(reopened2.getAccount(acc.id)?.cooldowns?.google, 'family quota cooldown is preserved')
+    const reloaded = reopened.getAccount(acc.id)!
+    assert.deepEqual(reloaded.cooldowns, {}, 'legacy family cooldowns purged on load')
+    assert.equal(reloaded.modelCooldowns, undefined, 'legacy model cooldowns purged on load')
+    assert.equal(reloaded.creditsCooldown, undefined, 'legacy credits cooldown purged on load')
+    assert.equal(reopened.isAccountEligible(reloaded, 'google'), true, 'reloaded account is immediately usable')
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
   }

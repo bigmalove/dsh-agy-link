@@ -107,7 +107,7 @@ test('Gap 3: catalog propagation lets explainIneligibility/selectAccount/getPool
   }
 })
 
-test('Gap 1: shared-group google/argon cooldowns, countdowns, failover, clearCooldown, and UI stay bidirectionally linked', async () => {
+test('Gap 1: shared-group google/argon stay linked for quota bench, session failover, clearCooldown, and UI', async () => {
   const { dir, pool, acc1, acc2, accFree, reset5h, reset7d } = makeSharedPool()
   try {
     const store = new SessionStore(join(dir, 'sessions.json'))
@@ -122,11 +122,40 @@ test('Gap 1: shared-group google/argon cooldowns, countdowns, failover, clearCoo
       model: 'gemini-pro-orchestrator-argon',
     })
 
-    // 1. google 429 on acc1 cools BOTH google and argon, clears sticky, rotates Orchestrator to acc2
+    // 1. A google 429 writes no cooldown at all: neither family is locked, the
+    // pool still rotates off acc1 through the shared-group pointer, and the
+    // stale session binding stops matching (no cooldown is required for either).
     pool.recordFailure(acc1.id, 'google', 'RESOURCE_EXHAUSTED (code 429)', futureIso)
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.google, undefined)
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.argon, undefined)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), null)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), null)
+    assert.equal(pool.getEarliestResetCountdown('argon'), null, 'the cooldown-only countdown is always empty now')
+    assert.equal(stickyAccount({ pool, store }, 'argon', 's1', 'gemini-pro-orchestrator-argon'), undefined)
+    const afterFail = await selectSessionAccount({
+      deps: { pool, store },
+      cfg,
+      model: 'gemini-pro-orchestrator-argon',
+      isAux: false,
+      sessionKey: 's1',
+    })
+    assert.equal(afterFail.account?.id, acc2.id, 'a plain 429 still rotates the shared group onto acc2')
+    assert.notEqual(afterFail.account?.id, accFree.id)
 
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), 'cooldown')
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), 'cooldown')
+    // 2. Draining the SHARED Gemini bucket benches google AND its folded argon
+    // view (the only blocker left), keeping acc1 out of rotation.
+    pool.updateAccountQuotas(acc1.id, {
+      google: {
+        remainingFraction: 0.02,
+        resetTime: reset5h,
+        weeklyFraction: 0.85,
+        weeklyResetTime: reset7d,
+        description: SHARED_GEMINI_DESC,
+        updatedAt: Date.now(),
+      },
+    })
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), 'quota')
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), 'quota')
     assert.equal(stickyAccount({ pool, store }, 'argon', 's1', 'gemini-pro-orchestrator-argon'), undefined)
 
     const rotated = await selectSessionAccount({
@@ -140,9 +169,7 @@ test('Gap 1: shared-group google/argon cooldowns, countdowns, failover, clearCoo
     assert.notEqual(rotated.account?.id, acc1.id)
     assert.notEqual(rotated.account?.id, accFree.id)
 
-    const resetArgon = pool.getEarliestResetCountdown('argon')
     const availArgon = pool.getEarliestAvailableCountdown('argon')
-    assert.ok(resetArgon !== null && resetArgon > 0, `expected >0 argon reset countdown, got ${resetArgon}`)
     assert.ok(availArgon !== null && availArgon > 0, `expected >0 argon available countdown, got ${availArgon}`)
 
     // UI/readout hygiene: shared-group cooling reports ['google'] (no duplicate argon), and AccountsPanel hides phantom Argon bar
@@ -169,55 +196,34 @@ test('Gap 1: shared-group google/argon cooldowns, countdowns, failover, clearCoo
     }))
     assert.equal(panelTree.includes('"Argon"'), false, 'shared-group cooling must not render a phantom Argon bar')
 
-    // 2. Reverse direction: argon 429 on acc2 cools BOTH argon & google; google advances to accFree while argon does not
-    pool.recordFailure(acc2.id, 'argon', 'RESOURCE_EXHAUSTED (code 429)', futureIso)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), 'cooldown')
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), 'cooldown')
-    assert.equal(pool.getPoolData().activeAccountIds?.google, accFree.id)
-    assert.notEqual(pool.getPoolData().activeAccountIds?.argon, accFree.id)
-
-    // 3. recordSuccess clears both peers in either direction
-    pool.recordSuccess(acc1.id, 'google')
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), null)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), null)
-
-    pool.recordSuccess(acc2.id, 'argon')
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), null)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), null)
-
-    // 4. clearCooldown(id, 'argon', true) lifts both cooldown and quota bench for BOTH argon and google
+    // 3. clearCooldown(id, 'argon', true) lifts the shared quota bench for BOTH families.
     const now = Date.now()
-    pool.updateAccountQuotas(acc1.id, {
-      google: {
-        remainingFraction: 0.02,
-        resetTime: reset5h,
-        weeklyFraction: 0.5,
-        weeklyResetTime: reset7d,
-        description: SHARED_GEMINI_DESC,
-        updatedAt: now,
-      },
-    })
-    pool.recordFailure(acc1.id, 'google', 'RESOURCE_EXHAUSTED (code 429)', futureIso)
     assert.equal(isQuotaBenched(pool.getAccount(acc1.id)!, 'google', now), true)
     assert.equal(isQuotaBenched(pool.getAccount(acc1.id)!, 'argon', now), true)
-
     pool.clearCooldown(acc1.id, 'argon', true)
     assert.equal(isQuotaBenched(pool.getAccount(acc1.id)!, 'google', now), false)
     assert.equal(isQuotaBenched(pool.getAccount(acc1.id)!, 'argon', now), false)
     assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), null)
     assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), null)
+
+    // 4. An argon 429 is equally inert in the reverse direction.
+    pool.recordFailure(acc2.id, 'argon', 'RESOURCE_EXHAUSTED (code 429)', futureIso)
+    assert.equal(pool.getAccount(acc2.id)!.cooldowns.argon, undefined)
+    assert.equal(pool.getAccount(acc2.id)!.cooldowns.google, undefined)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), null)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), null)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('Gap 1b: createLiveQuotaController records both families for shared-group subagent 429 when !alt', () => {
+test('Gap 1b: a subagent 429 fires no cooldown; it only switches when an alternative account exists', () => {
   const { dir, pool, acc1, acc2, accFree } = makeSharedPool()
   try {
     pool.setAccountEnabled(acc2.id, false)
     pool.setAccountEnabled(accFree.id, false)
     let killed = false
-    const ctrl = createLiveQuotaController({
+    const soloCtrl = createLiveQuotaController({
       pool,
       account: pool.getAccount(acc1.id)!,
       inputFamily: 'argon',
@@ -225,28 +231,51 @@ test('Gap 1b: createLiveQuotaController records both families for shared-group s
       emitNotice: () => {},
       onTriggerKill: () => { killed = true },
     })
+    soloCtrl.handleQuotaExhausted({
+      source: 'subagent-transcript',
+      role: 'Worker',
+      model: 'gemini-4-hydrogen',
+      errorText: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h0m0s.',
+    })
+    assert.equal(killed, false, 'no alternative account -> the turn must not be killed for a disabled cooldown')
+    assert.equal(soloCtrl.cooledFamilies().size, 0, 'nothing is cooled any more')
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.google, undefined)
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.argon, undefined)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), null)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), null)
 
+    // With a healthy alternative the live controller still switches mid-run.
+    pool.setAccountEnabled(acc2.id, true)
+    let switched = false
+    const ctrl = createLiveQuotaController({
+      pool,
+      account: pool.getAccount(acc1.id)!,
+      inputFamily: 'argon',
+      activeModel: 'gemini-pro-orchestrator-argon',
+      emitNotice: () => {},
+      onTriggerKill: () => { switched = true },
+    })
     ctrl.handleQuotaExhausted({
       source: 'subagent-transcript',
       role: 'Worker',
       model: 'gemini-4-hydrogen',
       errorText: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h0m0s.',
     })
-
-    assert.equal(killed, false)
-    assert.equal(ctrl.cooledFamilies().has('google'), true)
-    assert.equal(ctrl.cooledFamilies().has('argon'), true)
+    assert.equal(switched, true, 'an eligible alternative still triggers the live failover switch')
+    assert.equal(ctrl.failoverState()?.family, 'google')
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.google, undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('Gap 1c: steady-state shared-group CLI /usage refresh preserves active 429 cooldown', async () => {
+test('Gap 1c: a steady-state shared-group CLI /usage refresh never resurrects a cooldown block', async () => {
   const { dir, pool, acc1 } = makeSharedPool()
   try {
     const futureIso = new Date(Date.now() + 2 * 3_600_000).toISOString()
     pool.recordFailure(acc1.id, 'google', 'RESOURCE_EXHAUSTED (code 429)', futureIso)
     assert.equal(pool.hasDedicatedGroup(acc1.id, 'argon'), false)
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.google, undefined)
 
     await refreshAccountQuotaPipeline(
       {
@@ -278,8 +307,11 @@ test('Gap 1c: steady-state shared-group CLI /usage refresh preserves active 429 
       true,
     )
 
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), 'cooldown')
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), 'cooldown')
+    assert.equal(pool.getAccount(acc1.id)!.quotas.google?.remainingFraction, 0.9, 'the CLI row is applied')
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.google, undefined, 'no cooldown is written by the refresh')
+    assert.equal(pool.getAccount(acc1.id)!.cooldowns.argon, undefined)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'google'), null)
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc1.id)!, 'argon'), null)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -366,14 +398,22 @@ test('Dedicated Argon isolation remains intact when quotas.argon exists', async 
     assert.equal(pool.getPoolData().activeAccountIds?.argon, acc2.id)
 
     pool.setActiveAccount(acc2.id, 'argon')
-    pool.recordFailure(acc2.id, 'argon', 'RESOURCE_EXHAUSTED (code 429)', reset5h)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), 'cooldown')
+    // Independent ledgers: draining the DEDICATED argon bucket leaves google untouched
+    // (the 429 itself no longer blocks either family).
+    pool.updateAccountQuotas(acc2.id, {
+      argon: { weeklyFraction: 0, weeklyResetTime: reset7d, updatedAt: Date.now() },
+    })
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), 'quota')
     assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), null)
 
     pool.recordFailure(acc2.id, 'google', 'RESOURCE_EXHAUSTED (code 429)', reset5h)
+    assert.equal(pool.getAccount(acc2.id)!.cooldowns.google, undefined)
+    assert.equal(pool.getAccount(acc2.id)!.cooldowns.argon, undefined)
     pool.recordSuccess(acc2.id, 'argon')
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), 'quota', 'success clears no quota bench')
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), null)
+    pool.clearCooldown(acc2.id, 'argon', true)
     assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'argon'), null)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc2.id)!, 'google'), 'cooldown')
 
     const store = new SessionStore(join(dir, 'sessions.json'))
     store.set(`sess-ded:${acc1.id}`, {

@@ -69,7 +69,6 @@ export function explainCreditsIneligibility(
   if (isAccountCriticalAuth(acc)) return 'auth'
   if (!effectiveAccountCreditsAllowed(cfg, acc)) return 'credits-disabled'
   if (typeof acc.aiCreditsBalance === 'number' && acc.aiCreditsBalance <= 0) return 'credits-empty'
-  if (acc.creditsCooldown && acc.creditsCooldown.cooldownUntil > now) return 'credits-cooldown'
   if (family === 'argon' && !accountHasArgon(acc, pool, pool?.catalogForAccount?.(acc.id))) return 'unsupported'
   if (model && pool?.isModelSupported && !pool.isModelSupported(acc, model)) return 'model-unsupported'
   return null

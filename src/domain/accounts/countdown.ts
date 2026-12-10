@@ -7,32 +7,24 @@ import { baseModelSlug, effectiveFamilyCooldown, effectiveFamilyQuota, type Mana
 import { is5hQuotaBenched, isWeeklyQuotaBenched, effectiveQuotaGateClearedAt, isAccountCriticalAuth } from '../../common/quota-bench.ts'
 import { LOW_QUOTA_5H, LOW_QUOTA_WEEKLY } from './selection.ts'
 
-/** Get countdown in milliseconds until the earliest account in cooldown resets. */
+/** 429 cooldowns are disabled: no account ever has a cooldown reset countdown. */
 export function earliestResetCountdown(
-  accounts: readonly ManagedAccount[],
-  family: ModelFamily,
-  now = Date.now(),
+  _accounts: readonly ManagedAccount[],
+  _family: ModelFamily,
+  _now = Date.now(),
 ): number | null {
-  let earliest: number | null = null
-  for (const acc of accounts) {
-    if (!acc.enabled) continue
-    const cd = effectiveFamilyCooldown(acc, family)
-    if (cd && cd.cooldownUntil > now && (earliest === null || cd.cooldownUntil < earliest)) {
-      earliest = cd.cooldownUntil
-    }
-  }
-  return earliest !== null ? Math.max(0, earliest - now) : null
+  return null
 }
 
 /**
- * Earliest moment ANY enabled account could serve `family` again: the sooner
- * of a cooldown expiry and a quota-window reset.
+ * Earliest moment ANY enabled account could serve `family` again (quota-window
+ * resets only; 429 cooldowns are disabled).
  */
 export function earliestAvailableCountdown(
   accounts: readonly ManagedAccount[],
   family: ModelFamily,
   now = Date.now(),
-  model?: string,
+  _model?: string,
 ): number | null {
   let earliest: number | null = null
   const bump = (at: number | null): void => {
@@ -44,7 +36,6 @@ export function earliestAvailableCountdown(
     const ms = Date.parse(iso)
     return !Number.isNaN(ms) && ms > now ? ms : null
   }
-  const slug = model ? baseModelSlug(model) : ''
   for (const acc of accounts) {
     if (!acc.enabled || isAccountCriticalAuth(acc)) continue
     let accountUnblockAt: number | null = null
@@ -55,12 +46,6 @@ export function earliestAvailableCountdown(
         return
       }
       if (accountUnblockAt === null || ms > accountUnblockAt) accountUnblockAt = ms
-    }
-    const cd = effectiveFamilyCooldown(acc, family)
-    if (cd && cd.cooldownUntil > now) requireAtLeast(cd.cooldownUntil)
-    if (slug !== '') {
-      const mcd = acc.modelCooldowns?.[slug]
-      if (mcd && mcd.cooldownUntil > now) requireAtLeast(mcd.cooldownUntil)
     }
     const quota = effectiveFamilyQuota(acc, family)
     const clearedAt = effectiveQuotaGateClearedAt(acc, family)

@@ -363,8 +363,16 @@ test('account-selection: win32 + parallelSameAccount pins the pool candidate dir
 })
 
 test('issue #207: win32 + parallelSameAccount enforces quotaModel findAccount and quotaClear', async () => {
+  const future = new Date(Date.now() + 3600_000).toISOString()
   const cooled = account('acc_cooled', {
-    modelCooldowns: { 'gemini-3-pro-image': { reason: 'quota', consecutiveFailures: 1, cooldownUntil: Date.now() + 60_000 } },
+    quotas: {
+      google: {
+        remainingFraction: 0.8,
+        resetTime: future,
+        updatedAt: Date.now(),
+        models: [{ modelId: 'gemini-3-pro-image', remainingFraction: 0, resetTime: future }],
+      },
+    },
   })
   const clear = account('acc_clear')
   const findCalls: unknown[][] = []

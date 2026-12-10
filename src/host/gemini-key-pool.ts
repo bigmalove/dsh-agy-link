@@ -60,9 +60,6 @@ function normalizeStoredKey(raw: unknown): StoredGeminiKey | null {
     enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
     createdAt: typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : 0,
     ...(typeof r.lastUsedAt === 'number' && Number.isFinite(r.lastUsedAt) ? { lastUsedAt: r.lastUsedAt } : {}),
-    ...(typeof r.cooldownUntil === 'number' && Number.isFinite(r.cooldownUntil) ? { cooldownUntil: r.cooldownUntil } : {}),
-    ...(typeof r.cooldownReason === 'string' ? { cooldownReason: r.cooldownReason } : {}),
-    ...(typeof r.consecutiveFailures === 'number' ? { consecutiveFailures: r.consecutiveFailures } : {}),
     ...(r.authInvalid === true ? { authInvalid: true } : {}),
     ...(typeof r.authError === 'string' ? { authError: r.authError } : {}),
   }
@@ -438,16 +435,15 @@ export class GeminiKeyPoolManager {
     this.persist()
   }
 
-  recordFailure(idOrAccId: string, reason: string, serverResetTime?: string): string | null {
+  recordFailure(idOrAccId: string, _reason: string, _serverResetTime?: string): string | null {
     this.ensureFresh()
     const targetId = extractGeminiKeyId(idOrAccId) ?? idOrAccId
     const entry = this.data.keys.find((k) => k.id === idOrAccId || k.id === targetId)
     if (!entry) return null
     const now = Date.now()
-    const failures = (entry.consecutiveFailures ?? 0) + 1
-    entry.consecutiveFailures = failures
-    entry.cooldownUntil = geminiKeyCooldownUntil(failures, serverResetTime, now)
-    entry.cooldownReason = redactSecretsInText(reason).slice(0, 240)
+    delete entry.cooldownUntil
+    delete entry.cooldownReason
+    delete entry.consecutiveFailures
     const nextId = this.advanceKeyInternal(entry.id, now)
     this.persist()
     return nextId

@@ -258,24 +258,23 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       const finish2 = chunks2[chunks2.length - 1] as { type: string; reason: { kind: string } }
       assert.equal(finish2.reason.kind, 'stop')
       assert.ok(elapsed2 < 9000, `expected failover well before the 15s fake loop, took ${elapsed2}ms`)
-      assert.ok((acc1.cooldowns.google?.cooldownUntil ?? 0) > Date.now(), 'looping account cooled down')
+      assert.equal(acc1.cooldowns.google, undefined, '429 cooldown disabled: looping account stays unlocked')
       assert.equal(pool2.getPoolData().lastActiveAccountId, acc2.id)
       assert.equal(readFileSync(invFile, 'utf8').split('\n').filter(Boolean).length, 2)
 
-      // 1 isolated account (no alternative) -> MUST still kill deadlocked parent quickly and surface RATE_LIMIT
+      // 1 isolated account (no alternative) -> never killed prematurely on 429 and never cooled down
       writeFileSync(invFile, '')
       process.env.FAKE_AGY_FAIL_ALL = '1'
+      process.env.FAKE_AGY_LOOP_WAIT_MS = '300'
       const pool1 = new AccountPoolManager(join(root, 'pool1'))
       pool1.setAccountEnabled('acc_primary', false)
-      pool1.createAccountSlot('Solo')
+      const solo = pool1.createAccountSlot('Solo')
       const { adapter: a1 } = makeAdapter(join(root, 'a1'), {}, { pool: pool1 })
-      const t1 = Date.now()
       const chunks1 = await collect(a1.stream(opts([msg('user', 'summarize solo')], { purpose: 'compaction' as never })))
-      const elapsed1 = Date.now() - t1
       const finish1 = chunks1[chunks1.length - 1] as { type: string; reason: { kind: string; failure?: { code: string } } }
       assert.equal(finish1.reason.kind, 'error')
       assert.equal(finish1.reason.failure?.code, Err.RATE_LIMIT)
-      assert.ok(elapsed1 < 9000, `expected solo parent 429 breaker well before the 15s fake loop, took ${elapsed1}ms`)
+      assert.equal(solo.cooldowns.google, undefined, 'solo account must not enter cooldown')
     } finally {
       process.env.FAKE_AGY_MODE = prevMode
       if (prevInv === undefined) delete process.env.FAKE_AGY_INVOCATION_FILE
@@ -303,16 +302,16 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       const accB = pool.createAccountSlot('FlashB')
       const future = new Date(Date.now() + 3600_000).toISOString()
       const now = Date.now()
-      // NeonA supports gemini-4-neon (and orchestrator-neon via backing evidence), currently cooling down;
+      // NeonA supports gemini-4-neon (and orchestrator-neon via backing evidence), currently quota-benched;
       // FlashB supports gemini-4-hydrogen only.
       pool.updateAccountQuotas(accA.id, {
         google: {
-          remainingFraction: 0.8,
+          remainingFraction: 0,
           resetTime: future,
           updatedAt: now,
           models: [
-            { modelId: 'gemini-4-neon', remainingFraction: 0.8, resetTime: future },
-            { modelId: 'gemini-4-hydrogen', remainingFraction: 0.8, resetTime: future },
+            { modelId: 'gemini-4-neon', remainingFraction: 0, resetTime: future },
+            { modelId: 'gemini-4-hydrogen', remainingFraction: 0, resetTime: future },
           ],
         },
       })
@@ -324,7 +323,6 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
           models: [{ modelId: 'gemini-4-hydrogen', remainingFraction: 0.8, resetTime: future }],
         },
       })
-      pool.recordFailure(accA.id, 'google', '429 cooldown')
 
       const store = new SessionStore(join(root, 'sessions.json'))
       const cfg = defaultConfig()

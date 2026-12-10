@@ -230,7 +230,7 @@ test('SessionStatus turns amber when google/all accounts are cooling, and stays 
   }
 })
 
-test('setActiveAccount rejects cooldown/quota-benched accounts consistently with getActiveAccountId', async () => {
+test('setActiveAccount rejects quota-benched accounts but no longer locks on 429, consistently with getActiveAccountId', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-status-active-'))
   try {
     const pool = new AccountPoolManager(dir)
@@ -253,10 +253,15 @@ test('setActiveAccount rejects cooldown/quota-benched accounts consistently with
     assert.equal(pool.setActiveAccount(second.id, 'google'), true)
     assert.equal(pool.getActiveAccountId('google'), second.id)
 
-    // Local 429 cooldown also blocks setActiveAccount until cleared.
+    // 429 failures no longer write a local cooldown, so they never lock pinning.
     pool.recordFailure(first.id, 'google', '429 Rate Limit', new Date(now + 60_000).toISOString())
-    assert.equal(pool.setActiveAccount(first.id, 'google'), false, 'cannot pin cooling account')
-    assert.equal(pool.getActiveAccountId('google'), second.id)
+    assert.equal(
+      pool.getAccounts().find((a) => a.id === first.id)?.cooldowns?.google,
+      undefined,
+      '429 must not write a family cooldown',
+    )
+    assert.equal(pool.setActiveAccount(first.id, 'google'), true, 'a 429 no longer locks the account')
+    assert.equal(pool.getActiveAccountId('google'), first.id)
 
     // /agy pool command reflects quota-limited instead of Ready.
     pool.updateAccountQuotas(second.id, {

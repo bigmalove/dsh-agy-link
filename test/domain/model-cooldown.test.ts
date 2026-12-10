@@ -62,7 +62,7 @@ function twoAccounts(root: string): { pool: AccountPoolManager; a: ManagedAccoun
 }
 
 describe('model-scoped cooldown', () => {
-  test('a model 429 cools only that model; the family and its other models stay available', () => {
+  test('a model 429 locks neither that model nor its family', () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-model-cd-'))
     try {
       const { pool, a } = twoAccounts(root)
@@ -70,28 +70,33 @@ describe('model-scoped cooldown', () => {
 
       const after = pool.getAccount(a.id)!
       assert.equal(after.cooldowns.google, undefined, 'the family must never be cooled by a model 429')
-      assert.ok(after.modelCooldowns?.[baseModelSlug(IMAGE)], 'the image model carries the cooldown')
-      assert.equal(pool.isAccountEligibleForModel(after, 'google', IMAGE), false)
+      assert.equal(after.modelCooldowns?.[baseModelSlug(IMAGE)], undefined, 'no model cooldown is written any more')
+      assert.equal(pool.isAccountEligibleForModel(after, 'google', IMAGE), true, 'the image model stays selectable')
       assert.equal(pool.isAccountEligibleForModel(after, 'google', DRIVER), true)
-      assert.equal(isModelQuotaClear(after, 'google', IMAGE, Date.now()), false)
+      assert.equal(isModelQuotaClear(after, 'google', IMAGE, Date.now()), true)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  test('the cooldown persists across a pool reload and a success clears it', () => {
+  test('a legacy model bucket never survives a pool reload and success is a no-op', () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-model-cd-persist-'))
     try {
       const dir = join(root, 'pool')
       const pool = new AccountPoolManager(dir)
       const a = pool.createAccountSlot('acc-a')
-      pool.recordModelFailure(a.id, IMAGE, 'capacity exhausted', '2026-11-23T20:46:40Z')
+      // Older builds persisted model buckets; plant one and flush it to disk.
+      pool.getAccount(a.id)!.modelCooldowns = {
+        [baseModelSlug(IMAGE)]: { cooldownUntil: Date.now() + 3_600_000, reason: '429', consecutiveFailures: 1 },
+      }
+      pool.updateAccountQuotas(a.id, { google: { remainingFraction: 1, weeklyFraction: 1, updatedAt: Date.now() } })
 
       const reloaded = new AccountPoolManager(dir)
-      assert.ok(reloaded.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)])
+      assert.equal(reloaded.getAccount(a.id)?.modelCooldowns, undefined, 'load() purges legacy model buckets')
 
       reloaded.recordModelSuccess(a.id, IMAGE)
-      assert.equal(reloaded.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)], undefined)
+      assert.equal(reloaded.getAccount(a.id)?.modelCooldowns, undefined)
+      assert.equal(reloaded.isAccountEligibleForModel(reloaded.getAccount(a.id)!, 'google', IMAGE), true)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -174,13 +179,18 @@ describe('ImageService model-scoped rotation', () => {
       assert.deepEqual(sawExclusions, [a.id], 'the failed account is excluded from the same request')
       assert.equal(pool.getActiveAccountId('google'), pointerBefore, 'the global sticky pointer must not move')
       assert.equal(pool.getAccount(a.id)?.cooldowns.google, undefined, 'no family cooldown')
-      assert.ok(pool.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)], 'only the image model cools down')
+      assert.equal(
+        pool.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)],
+        undefined,
+        'the 429 locks neither the family nor the image model',
+      )
+      assert.equal(pool.isAccountEligibleForModel(pool.getAccount(a.id)!, 'google', IMAGE), true)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  test('preserves full quota reset window from chunked IMAGE_ERROR and avoids premature onModelSuccess', async () => {
+  test('chunked IMAGE_ERROR rotates without locking the bucket and avoids premature onModelSuccess', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-img-chunked-429-'))
     try {
       const { pool, a, b } = twoAccounts(root)
@@ -233,25 +243,37 @@ describe('ImageService model-scoped rotation', () => {
           ),
       })
 
-      const beforeMs = Date.now()
       const res = await service.generate({ prompt: 'a cat' })
       assert.equal(res.ok, true, res.error)
       assert.equal(attempts, 2)
       assert.deepEqual(successCalls, [b.id], 'failed ok:true 429 attempt must not invoke onModelSuccess')
-      const cd = pool.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)]
-      assert.ok(cd, 'chunked 429 must record modelCooldown')
-      const remainingMs = cd.cooldownUntil - beforeMs
-      assert.ok(remainingMs > 5 * 3600_000, 'reset duration (~6h) must survive chunking rather than falling back to 15m; got ' + remainingMs + 'ms')
+      assert.equal(
+        pool.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)],
+        undefined,
+        'chunked 429 must not write a model cooldown (full reset text is no longer armed)',
+      )
+      assert.equal(pool.isAccountEligibleForModel(pool.getAccount(a.id)!, 'google', IMAGE), true, 'the bucket stays usable')
+      assert.equal(pool.explainIneligibility(pool.getAccount(a.id)!, 'google'), null)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  test('does not clear an existing modelCooldown when an ok:true run fails without a valid artifact', async () => {
+  test('a failed run without a valid artifact never lifts the model bucket quota bench', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-img-fail-no-clear-'))
     try {
       const { pool, a } = twoAccounts(root)
-      pool.recordModelFailure(a.id, IMAGE, 'prior 429', new Date(Date.now() + 3600_000).toISOString())
+      const now = Date.now()
+      // The only thing that can bench a bucket now is its own drained quota window.
+      pool.updateAccountQuotas(a.id, {
+        google: {
+          remainingFraction: 1,
+          weeklyFraction: 1,
+          updatedAt: now,
+          models: [{ modelId: IMAGE, remainingFraction: 0, resetTime: new Date(now + 3_600_000).toISOString() }],
+        },
+      })
+      assert.equal(isModelQuotaClear(pool.getAccount(a.id)!, 'google', IMAGE, now), false)
       const hooks = createPoolQuotaHooks(pool)
 
       const service = new ImageService({
@@ -272,7 +294,12 @@ describe('ImageService model-scoped rotation', () => {
       const res = await service.generate({ prompt: 'a cat' })
       assert.equal(res.ok, false)
       assert.equal(res.code, 'IMAGE_TOOL_ERROR')
-      assert.ok(pool.getAccount(a.id)?.modelCooldowns?.[baseModelSlug(IMAGE)], 'failed run must not clear pre-existing modelCooldown')
+      assert.equal(
+        isModelQuotaClear(pool.getAccount(a.id)!, 'google', IMAGE, Date.now()),
+        false,
+        'a failed run must not lift the drained image bucket',
+      )
+      assert.equal(pool.getAccount(a.id)?.quotaGateClearedAt?.google, undefined, 'no gate-clear stamp is written')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

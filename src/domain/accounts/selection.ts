@@ -73,14 +73,6 @@ export function explainIneligibility(
       return 'unsupported'
     }
   }
-  const cd = effectiveFamilyCooldown(acc, family)
-  if (cd && cd.cooldownUntil > now) return 'cooldown'
-  // A model-scoped cooldown (e.g. the image model's own 429) removes the
-  // account only for THAT model — other models in the family stay usable.
-  if (model) {
-    const mcd = acc.modelCooldowns?.[baseModelSlug(model)]
-    if (mcd && mcd.cooldownUntil > now) return 'model-cooldown'
-  }
   if (isQuotaBenched(acc, family, now, model)) return 'quota'
   return null
 }
@@ -156,8 +148,6 @@ export function pickEligibleAccount(
  */
 export function isModelQuotaClear(acc: ManagedAccount, family: ModelFamily, model: string, now: number): boolean {
   if (model.trim() === '') return true
-  const mcd = acc.modelCooldowns?.[baseModelSlug(model)]
-  if (mcd && mcd.cooldownUntil > now) return false
   return !isQuotaBenched(acc, family, now, model)
 }
 

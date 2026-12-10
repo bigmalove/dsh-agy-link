@@ -235,7 +235,7 @@ test('Phase 1: catalog fixes — (Extra) label stripping, noise filtering, virtu
   assert.equal(freeModels.some((m) => m.id.includes('argon')), false, 'Free account must not inherit Argon from shared this.current')
 })
 
-test('Phase 1: siblingAliases with identical aliases, sweepStaleStaging minAgeMs, and non-mutating PoolStore 3-way merge', () => {
+test('Phase 1: siblingAliases with identical aliases, sweepStaleStaging minAgeMs, and cooldown-free PoolStore 3-way merge', () => {
   const dupA = mkAcc({ id: 'acc_1', alias: 'Backup', email: 'same@example.com' })
   const dupB = mkAcc({ id: 'acc_2', alias: 'Backup', email: 'same@example.com' })
   assert.deepEqual(siblingAliases(dupA, [dupA, dupB]), ['Backup (acc_2)'])
@@ -251,7 +251,8 @@ test('Phase 1: siblingAliases with identical aliases, sweepStaleStaging minAgeMs
     utimesSync(oldStaging, oldDate, oldDate)
     assert.equal(pool.sweepStaleStaging(), 1, 'sweepStaleStaging must preserve active <30m staging dirs and remove old ones')
 
-    // PoolStore 3-way merges enabled + modelCooldowns across concurrent hosts
+    // PoolStore 3-way merges `enabled` across concurrent hosts and DROPS any
+    // cooldown bookkeeping (429 cooldowns were removed wholesale).
     const storeA = new PoolStore(dir)
     const loadedA = storeA.load().data
     storeA.snapshot(loadedA)
@@ -267,7 +268,9 @@ test('Phase 1: siblingAliases with identical aliases, sweepStaleStaging minAgeMs
     loadedA.accounts[0]!.alias = 'Renamed'
     const afterA = storeA.persist(loadedA)
     assert.equal(afterA.accounts[0]!.enabled, false, 'concurrent enabled=false on disk must survive 3-way merge')
-    assert.ok(afterA.accounts[0]!.modelCooldowns?.['gemini-3-1-flash-image'], 'concurrent modelCooldowns must survive 3-way merge')
+    assert.equal(afterA.accounts[0]!.modelCooldowns, undefined, 'cooldown bookkeeping is never merged back')
+    assert.deepEqual(afterA.accounts[0]!.cooldowns, {}, 'family cooldowns are cleared by the merge')
+    assert.equal(afterA.accounts[0]!.alias, 'Renamed', 'our own rename survives the merge')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

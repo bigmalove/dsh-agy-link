@@ -174,7 +174,10 @@ test('lease routes: pinned unknown account → 404, nothing selectable → 503 w
   assert.equal(nf.status, 404)
   assert.equal(nf.json.code, 'account_not_found')
   const reset = new Date(Date.now() + 600_000).toISOString()
-  for (const acc of s.pool.getAccounts()) s.pool.recordFailure(acc.id, 'google', 'quota exhausted', reset)
+  const now = Date.now()
+  for (const acc of s.pool.getAccounts()) {
+    s.pool.updateAccountQuotas(acc.id, { google: { remainingFraction: 0, resetTime: reset, updatedAt: now } })
+  }
   const none = await s.call('/lease/acquire', 'POST', { holder: 'h' })
   assert.equal(none.status, 503)
   assert.equal(none.json.code, 'no_account')

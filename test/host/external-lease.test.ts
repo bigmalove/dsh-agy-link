@@ -203,8 +203,9 @@ test('pinned SlotUnavailableError → 409; WaitTimeoutError → 504 slot_timeout
 test('no selectable account → 503 no_account with retryAfterMs from the earliest reset', async (t) => {
   const s = setup(t)
   const reset = new Date(Date.now() + 600_000).toISOString()
-  s.pool.recordFailure(s.primary.id, 'google', 'quota exhausted', reset)
-  s.pool.recordFailure(s.second.id, 'google', 'quota exhausted', reset)
+  const now = Date.now()
+  s.pool.updateAccountQuotas(s.primary.id, { google: { remainingFraction: 0, resetTime: reset, updatedAt: now } })
+  s.pool.updateAccountQuotas(s.second.id, { google: { remainingFraction: 0, resetTime: reset, updatedAt: now } })
   const out = await s.registry.acquire({ holder: 'h', model: 'gemini-3-flash' })
   assert.equal(out.ok, false)
   if (out.ok) return
@@ -263,7 +264,7 @@ test('release settles exactly once with the shared one-shot classification', asy
   assert.equal(s.released.length, cases.length, 'every slot released exactly once')
   const acc = s.pool.getAccount(s.second.id)!
   assert.equal(acc.authRequired, true, 'TOS quarantines')
-  assert.ok((acc.cooldowns.google?.cooldownUntil ?? 0) > Date.now(), 'quota cooled the family')
+  assert.equal(acc.cooldowns.google, undefined, 'quota does not cool the family')
   assert.equal(s.pool.isModelSupported(acc, 'gemini-x'), false, 'model marked unsupported')
 })
 

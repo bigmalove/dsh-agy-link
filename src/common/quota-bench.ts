@@ -99,9 +99,9 @@ export function isQuotaBenched(acc: ManagedAccount, family: ModelFamily, now: nu
   return matched.every((m) => isWindowBenched(m.remainingFraction, m.resetTime ?? quota.resetTime ?? quota.weeklyResetTime, LOW_QUOTA_WEEKLY, now))
 }
 
-/** True when any family on the account has an active local 429 cooldown timer. */
-export function accountHasActiveCooldown(acc: ManagedAccount, now: number): boolean {
-  return Object.values(acc.cooldowns ?? {}).some((cd) => Boolean(cd && cd.cooldownUntil > now))
+/** Local 429 cooldown timers are disabled: always false. */
+export function accountHasActiveCooldown(_acc: ManagedAccount, _now: number): boolean {
+  return false
 }
 
 /**
@@ -115,34 +115,26 @@ export function accountHasQuotaBench(acc: ManagedAccount, now: number): boolean 
   return QUOTA_FAMILIES.some((fam) => isQuotaBenched(acc, fam, now))
 }
 
-/** True when a family has an active local 429 cooldown timer on this account. */
-export function isFamilyInCooldown(acc: ManagedAccount, family: ModelFamily, now: number): boolean {
-  const cd = effectiveFamilyCooldown(acc, family)
-  return Boolean(cd && cd.cooldownUntil > now)
+/** Local 429 cooldown timers are disabled: always false. */
+export function isFamilyInCooldown(_acc: ManagedAccount, _family: ModelFamily, _now: number): boolean {
+  return false
 }
 
 /**
  * Single source of truth for whether one model family on an account is
- * currently cooling (either via an active 429 cooldown timer or proactive
- * low-quota benching).
+ * currently cooling (proactive low-quota benching only; 429 cooldown disabled).
  */
 export function isFamilyCooling(acc: ManagedAccount, family: ModelFamily, now: number): boolean {
-  return isFamilyInCooldown(acc, family, now) || isQuotaBenched(acc, family, now)
+  return isQuotaBenched(acc, family, now)
 }
 
 /** Known quota families explicitly tracked on this account. */
 export function accountKnownFamilies(acc: ManagedAccount): QuotaFamily[] {
   return QUOTA_FAMILIES.filter((fam) => {
     if (fam === 'argon') {
-      // A bare `cooldowns.argon` entry is NOT evidence that the account has an
-      // Argon book: Argon is gone from the current lineup, so the only way such
-      // an entry can appear now is a retired model/role model that the account
-      // can never serve again (reported 2026-12-04: a Free-tier card rendered a
-      // phantom "Argon · — · 冷却中" row). Treat a family the account cannot
-      // serve as unknown instead of cooling.
       return !argonSharesGoogleGroup(acc) && accountHasArgon(acc)
     }
-    return acc.quotas?.[fam] !== undefined || acc.cooldowns?.[fam] !== undefined
+    return acc.quotas?.[fam] !== undefined
   })
 }
 

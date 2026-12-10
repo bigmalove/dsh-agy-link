@@ -20,7 +20,7 @@ test('isThirdPartyQuotaError matches explicit third-party / Gemini redirect mess
   assert.equal(isThirdPartyQuotaError(undefined), false)
 })
 
-test('AccountPoolManager.recordFailure redirects third-party quota on google/argon to anthropic+openai without cooling google', () => {
+test('AccountPoolManager.recordFailure redirects third-party quota on google/argon to anthropic+openai without writing any cooldown', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-3p-quota-'))
   const pool = new AccountPoolManager(dir)
   const acc1 = pool.getAccounts()[0]!
@@ -34,8 +34,8 @@ test('AccountPoolManager.recordFailure redirects third-party quota on google/arg
   const updated = pool.getAccounts().find((a) => a.id === acc1.id)!
   assert.equal(updated.cooldowns?.google, undefined, 'google must never be cooled by a third-party quota error')
   assert.equal(updated.cooldowns?.argon, undefined, 'argon must never be cooled by a third-party quota error')
-  assert.ok(updated.cooldowns?.anthropic, 'anthropic pool should be cooled')
-  assert.ok(updated.cooldowns?.openai, 'openai pool should be cooled')
+  assert.equal(updated.cooldowns?.anthropic, undefined, '429 cooldowns are disabled: anthropic stays unlocked')
+  assert.equal(updated.cooldowns?.openai, undefined, '429 cooldowns are disabled: openai stays unlocked')
   assert.equal(pool.getPoolData().activeAccountIds?.google, acc1.id, 'google active account pointer stays untouched')
   assert.equal(pool.getPoolData().activeAccountIds?.anthropic, acc2.id, 'anthropic pointer advances to next account')
   assert.equal(pool.getPoolData().activeAccountIds?.openai, acc2.id, 'openai pointer advances to next account')
@@ -60,8 +60,9 @@ test('settleRunFailure routes model-less third-party quota errors on google to a
 
   const out = settleRunFailure(pool, account, 'google', 'gemini-4-neon', facts)
   assert.equal(out?.kind, 'quota')
-  assert.equal(calls[0]?.[0], 'recordFailure')
+  assert.deepEqual(calls.map((c) => c[0]), ['advanceAccount', 'advanceAccount'], '429 only rotates accounts, never records a cooldown')
   assert.equal(calls[0]?.[2], 'anthropic')
+  assert.equal(calls[1]?.[2], 'google')
 })
 
 test('createLiveQuotaController and createPoolQuotaHooks never cool google on third-party quota errors', () => {
@@ -89,17 +90,20 @@ test('createLiveQuotaController and createPoolQuotaHooks never cool google on th
   assert.equal(state?.crossFamily, true)
   const afterLive = pool.getAccounts().find((a) => a.id === acc1.id)!
   assert.equal(afterLive.cooldowns?.google, undefined)
-  assert.ok(afterLive.cooldowns?.anthropic)
-  assert.ok(afterLive.cooldowns?.openai)
+  assert.equal(afterLive.cooldowns?.anthropic, undefined, '429 cooldowns are disabled: live failover never cools a family')
+  assert.equal(afterLive.cooldowns?.openai, undefined)
 
   // Also verify createPoolQuotaHooks.onQuotaExhausted
   const dir2 = mkdtempSync(join(tmpdir(), 'agy-3p-hooks-'))
   const pool2 = new AccountPoolManager(dir2)
   const a1 = pool2.getAccounts()[0]!
+  const a2 = pool2.commitStagingAccount('acc_second', join(dir2, 'acc_second'), 'second')
   const hooks = createPoolQuotaHooks(pool2)
   hooks.onQuotaExhausted(a1.id, 'gemini-4-neon', THIRD_PARTY_ERR)
   const afterHook = pool2.getAccounts().find((a) => a.id === a1.id)!
   assert.equal(afterHook.cooldowns?.google, undefined)
-  assert.ok(afterHook.cooldowns?.anthropic)
-  assert.ok(afterHook.cooldowns?.openai)
+  assert.equal(afterHook.cooldowns?.anthropic, undefined)
+  assert.equal(afterHook.cooldowns?.openai, undefined)
+  assert.equal(pool2.getPoolData().activeAccountIds?.anthropic, a2.id, 'multi-account pool still advances the redirected family')
+  assert.equal(pool2.getPoolData().activeAccountIds?.google, a2.id, 'and the originating family rotates too')
 })

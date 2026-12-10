@@ -95,7 +95,8 @@ test('/agy auth-mode, fallback-order, pool-policy, and gemini-key manage keys an
   geminiKeys.recordFailure(alphaId, 'rate_limit')
   const listPop = await def.handler({ rawInput: 'gemini-key status' } as never)
   assert.ok(listPop.text?.includes('Alpha Key'))
-  assert.ok(listPop.text?.includes('cooling'))
+  assert.ok(listPop.text?.includes('ready'))
+  assert.ok(!listPop.text?.includes('cooling'))
 
   assert.equal((await def.handler({ rawInput: 'gemini-key clear-cooldown nonexistent' } as never)).kind, 'error')
   const busBeforeClear = bus.currentVersion

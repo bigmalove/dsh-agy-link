@@ -126,7 +126,7 @@ test('PoolAdmin.recordSuccess never erases terminal TOS_VIOLATION quarantine', (
   }
 })
 
-test('PoolStore.persist merges fresher quotas, longer cooldowns and terminal TOS bans across processes', () => {
+test('PoolStore.persist merges fresher quotas and terminal TOS bans across processes without reviving cooldowns', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-p2-store-'))
   try {
     const storeA = new PoolStore(dir)
@@ -134,7 +134,7 @@ test('PoolStore.persist merges fresher quotas, longer cooldowns and terminal TOS
     const initial = storeA.bootstrapDefaultAccount(loadedA.data, undefined, { firstRun: loadedA.firstRun })
     storeA.markKnown('acc_primary')
 
-    // Process B loads the same pool.json and writes a 429 cooldown + newer quota + TOS ban
+    // Process B loads the same pool.json and writes a legacy 429 cooldown + newer quota + TOS ban
     const storeB = new PoolStore(dir)
     const dataB = storeB.load().data
     storeB.markKnown('acc_primary')
@@ -150,7 +150,7 @@ test('PoolStore.persist merges fresher quotas, longer cooldowns and terminal TOS
     const merged = storeA.persist(initial)
     const mergedPrimary = merged.accounts[0]!
     assert.equal(mergedPrimary.quotas.google?.remainingFraction, 0.42)
-    assert.ok((mergedPrimary.cooldowns.anthropic?.cooldownUntil ?? 0) > Date.now())
+    assert.equal(mergedPrimary.cooldowns.anthropic, undefined)
     assert.equal(mergedPrimary.authRequired, true)
     assert.match(mergedPrimary.authError ?? '', /TOS_VIOLATION/)
   } finally {

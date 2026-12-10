@@ -124,13 +124,6 @@ function applyScalarDiskAdoptions(
     clone.aiCreditsUpdatedAt = diskAcc.aiCreditsUpdatedAt
     touched = true
   }
-  const dCredCd = diskAcc.creditsCooldown
-  const oCredCd = ourAcc.creditsCooldown
-  const bCredCd = baseAcc?.creditsCooldown
-  if (dCredCd && dCredCd.cooldownUntil > Date.now() && dCredCd.cooldownUntil > (oCredCd?.cooldownUntil ?? 0) && dCredCd.cooldownUntil !== (bCredCd?.cooldownUntil ?? 0)) {
-    clone.creditsCooldown = dCredCd
-    touched = true
-  }
   if (baseAcc !== undefined && !sameJson(diskAcc.bankedResets, baseAcc.bankedResets) && sameJson(ourAcc.bankedResets, baseAcc.bankedResets)) {
     if (diskAcc.bankedResets === undefined) delete clone.bankedResets
     else clone.bankedResets = diskAcc.bankedResets
@@ -154,28 +147,7 @@ function mergeAccountFromDisk(
     const bq = baseAcc?.quotas?.[fam]
     if ((dq.updatedAt ?? 0) > (oq?.updatedAt ?? 0) && (dq.updatedAt ?? 0) > (bq?.updatedAt ?? 0)) {
       nextQuot = { ...nextQuot, [fam]: dq }
-      const dcd = diskAcc.cooldowns?.[fam]
-      if (!dcd || dcd.cooldownUntil <= now) adoptedForReconcile[fam] = dq
-      changed = true
-    }
-  }
-  let nextCd = ourAcc.cooldowns
-  for (const [fam, dcd] of Object.entries(diskAcc.cooldowns ?? {}) as [ModelFamily, ManagedAccount['cooldowns'][ModelFamily]][]) {
-    if (!dcd || dcd.cooldownUntil <= now) continue
-    const ocd = ourAcc.cooldowns?.[fam]
-    const bcd = baseAcc?.cooldowns?.[fam]
-    if (dcd.cooldownUntil > (ocd?.cooldownUntil ?? 0) && dcd.cooldownUntil !== (bcd?.cooldownUntil ?? 0)) {
-      nextCd = { ...nextCd, [fam]: dcd }
-      changed = true
-    }
-  }
-  let nextModelCd = ourAcc.modelCooldowns
-  for (const [slug, dcd] of Object.entries(diskAcc.modelCooldowns ?? {})) {
-    if (!dcd || dcd.cooldownUntil <= now) continue
-    const ocd = ourAcc.modelCooldowns?.[slug]
-    const bcd = baseAcc?.modelCooldowns?.[slug]
-    if (dcd.cooldownUntil > (ocd?.cooldownUntil ?? 0) && dcd.cooldownUntil !== (bcd?.cooldownUntil ?? 0)) {
-      nextModelCd = { ...(nextModelCd ?? {}), [slug]: dcd }
+      adoptedForReconcile[fam] = dq
       changed = true
     }
   }
@@ -192,10 +164,11 @@ function mergeAccountFromDisk(
   const clone: ManagedAccount = {
     ...ourAcc,
     quotas: { ...nextQuot },
-    cooldowns: { ...nextCd },
-    ...(nextModelCd ? { modelCooldowns: { ...nextModelCd } } : {}),
+    cooldowns: {},
     ...(nextGateCleared ? { quotaGateClearedAt: { ...nextGateCleared } } : {}),
   }
+  delete clone.modelCooldowns
+  delete clone.creditsCooldown
   const scalarTouched = applyScalarDiskAdoptions(clone, ourAcc, diskAcc, baseAcc)
   if (!changed && !scalarTouched) return { acc: ourAcc, changed: false }
   if (Object.keys(adoptedForReconcile).length > 0) {
@@ -278,7 +251,10 @@ export class PoolStore {
             // isAccountEligible -> selectAccount, so EVERY turn failed with an
             // opaque internal error and no failover at all.
             if (!acc || typeof acc !== 'object') continue
-            if (acc.cooldowns === undefined || acc.cooldowns === null) acc.cooldowns = {}
+            // 429 cooldowns are disabled: purge any legacy cooldown timers on load.
+            acc.cooldowns = {}
+            delete acc.modelCooldowns
+            delete acc.creditsCooldown
             if (acc.quotas === undefined || acc.quotas === null) acc.quotas = {}
             if (acc.enabled === undefined) acc.enabled = true
             // A hand-edited record may have written a non-object here; the
@@ -289,15 +265,12 @@ export class PoolStore {
             ) {
               acc.quotaGateClearedAt = undefined
             }
-            for (const [fam, cd] of Object.entries(acc.cooldowns)) {
-              if (cd && cd.reason === 'agy run aborted by caller') {
-                delete acc.cooldowns[fam as ModelFamily]
-              }
-            }
           }
           return {
             ...defaultPoolData(),
             ...parsed,
+            defaultCooldownMs: 0,
+            maxCooldownMs: 0,
             mode: 'sequential',
           }
         }

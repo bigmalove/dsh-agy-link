@@ -108,15 +108,26 @@ test('Plan A (expiry_first): switching to Claude or GPT-OSS follows active googl
   assert.equal(resolveSessionView(services, 'sess-claude').accountId, god.id)
 })
 
-test('Plan A fallback: when active google account is cooling or unsupported for Claude, falls back to q98 by expiry_first', (t) => {
+test('Plan A fallback: when active google account is quota-drained or unsupported for Claude, falls back to q98 by expiry_first', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-plan-a-fallback-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const now = Date.now()
   const { pool, q98, god } = makeThreeAccountPool(dir, now)
 
   pool.markAccountActive(god.id, 'google')
-  pool.recordFailure(god.id, 'anthropic', '429 Rate Limit', isoFrom(now, 1))
-  assert.equal(pool.getPoolData().resolvedActiveAccountIds?.anthropic, q98.id, 'cooling Claude on god falls back to q98 by expiry_first')
+  // Quota bench (0% with a future reset) is the only blocker left now that 429
+  // cooldowns are gone.
+  const godAcc = pool.getAccount(god.id)!
+  godAcc.quotas.anthropic = {
+    ...godAcc.quotas.anthropic,
+    remainingFraction: 0,
+    weeklyFraction: 0.9,
+    resetTime: isoFrom(now, 4),
+    weeklyResetTime: isoFrom(now, 120),
+    updatedAt: now,
+  }
+  assert.equal(pool.explainIneligibility(godAcc, 'anthropic'), 'quota')
+  assert.equal(pool.getPoolData().resolvedActiveAccountIds?.anthropic, q98.id, 'a drained Claude on god falls back to q98 by expiry_first')
   assert.equal(pool.selectAccount('anthropic', 'claude-opus-4-6')?.id, q98.id)
 
   // Free Gemini-only account (has google quota, no anthropic/openai quota) must NOT be followed for Claude
@@ -124,7 +135,7 @@ test('Plan A fallback: when active google account is cooling or unsupported for 
   pool.updateAccountQuotas(freeOnly.id, {
     google: { remainingFraction: 1, weeklyFraction: 1, resetTime: isoFrom(now, 1), weeklyResetTime: isoFrom(now, 24), updatedAt: now },
   })
-  pool.clearCooldown(god.id, 'anthropic')
+  pool.clearCooldown(god.id, 'anthropic', true)
   pool.setActiveAccount(freeOnly.id, 'google')
   assert.notEqual(pool.getPoolData().activeAccountIds?.anthropic, freeOnly.id, 'Gemini-only account must not be pinned for anthropic')
   assert.equal(pool.getPoolData().resolvedActiveAccountIds?.anthropic, q98.id, 'anthropic falls back cleanly to earliest-expiring q98')
@@ -150,15 +161,21 @@ test('Plan A fresh/policy-reset pool: all eligible families converge onto top el
   assert.notEqual(data.resolvedActiveAccountIds?.openai, dao.id)
 })
 
-test('Plan A all-Google-cooling: switching to Claude still follows active google/lastActiveAccountId when its Claude is healthy', (t) => {
+test('Plan A all-Google-drained: switching to Claude still follows active google/lastActiveAccountId when its Claude is healthy', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-plan-a-all-google-cool-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const now = Date.now()
   const { pool, dao, god } = makeThreeAccountPool(dir, now)
 
   pool.markAccountActive(god.id, 'google')
+  // Drain every Google bucket (q98 already sits at 0% from the fixture): no
+  // google anchor is selectable, yet Claude keeps following the sticky account.
   for (const id of [dao.id, god.id]) {
+    const acc = pool.getAccount(id)!
+    acc.quotas.google = { ...acc.quotas.google, remainingFraction: 0, resetTime: isoFrom(now, 4), updatedAt: now }
+    assert.equal(pool.explainIneligibility(acc, 'google'), 'quota')
     pool.recordFailure(id, 'google', '429 Rate Limit', isoFrom(now, 1))
+    assert.equal(pool.getAccount(id)!.cooldowns.google, undefined, '429 writes no cooldown')
   }
   const data = pool.getPoolData()
   assert.equal(data.resolvedActiveAccountIds?.google, undefined)
@@ -172,11 +189,20 @@ test('Plan B account-level pin + per-family override + independent cooldown drif
   const now = Date.now()
   const { pool, dao, q98, god } = makeThreeAccountPool(dir, now)
 
-  // Give god eligible dedicated argon too, and put dao's openai into cooldown before pinning dao
+  // Give god eligible dedicated argon too, and drain god's openai bucket before pinning god
   pool.updateAccountQuotas(god.id, {
     argon: { weeklyFraction: 0.9, weeklyResetTime: isoFrom(now, 144), updatedAt: now },
   })
-  pool.recordFailure(god.id, 'openai', '429 Rate Limit', isoFrom(now, 1))
+  const godAcc = pool.getAccount(god.id)!
+  godAcc.quotas.openai = {
+    ...godAcc.quotas.openai,
+    remainingFraction: 0,
+    weeklyFraction: 0.85,
+    resetTime: isoFrom(now, 4),
+    weeklyResetTime: isoFrom(now, 120),
+    updatedAt: now,
+  }
+  assert.equal(pool.explainIneligibility(godAcc, 'openai'), 'quota')
 
   // Account-level pin on god pins eligible google, anthropic, argon while skipping cooling openai
   assert.equal(pool.setActiveAccount(god.id, 'google'), true)
@@ -188,8 +214,9 @@ test('Plan B account-level pin + per-family override + independent cooldown drif
   assert.ok((data.manualPinAtByFamily?.google ?? 0) > 0)
   assert.ok((data.manualPinAtByFamily?.anthropic ?? 0) > 0)
 
-  // Clear god openai cooldown and re-pin god -> openai is now pinned too
-  pool.clearCooldown(god.id, 'openai')
+  // Lift god's openai quota bench and re-pin god -> openai is now pinned too
+  pool.clearCooldown(god.id, 'openai', true)
+  assert.equal(pool.isAccountEligible(pool.getAccount(god.id)!, 'openai'), true)
   assert.equal(pool.setActiveAccount(god.id, 'google'), true)
   assert.equal(pool.getPoolData().activeAccountIds?.openai, god.id)
 

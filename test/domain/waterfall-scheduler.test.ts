@@ -388,13 +388,13 @@ test('pool_fallback + manual_order walks interleaved OAuth + Gemini Key credenti
     }
   }
 
-  // 3. Cool down k1 -> moves to #2 a1
-  k1.cooldownUntil = now + 60_000
+  // 3. Disable k1 (429 cooldowns are gone, so keys are taken out by enable/auth state) -> moves to #2 a1
+  k1.enabled = false
   const step2 = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now })
   assert.equal(step2.kind === 'selected' && step2.tier === 'pool_free' && step2.account.id, 'a1')
 
-  // 4. Exhaust a1 -> moves to #3 k2 (fallback: true because OAuth a1 is ahead)
-  a1.cooldowns.google = { cooldownUntil: now + 600_000, reason: 'quota', consecutiveFailures: 1 }
+  // 4. Quota-bench a1 -> moves to #3 k2 (fallback: true because OAuth a1 is ahead)
+  a1.quotas = { ...allQuotas, google: { remainingFraction: 0, resetTime: new Date(now + 600_000).toISOString(), updatedAt: now } }
   const step3 = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now })
   assert.equal(step3.kind, 'selected')
   if (step3.kind === 'selected' && step3.tier === 'gemini_api_key') {
@@ -402,27 +402,27 @@ test('pool_fallback + manual_order walks interleaved OAuth + Gemini Key credenti
     assert.equal(step3.fallback, true)
   }
 
-  // 5. Cool down k2 -> moves to #4 a2
-  k2.cooldownUntil = now + 60_000
+  // 5. Disable k2 -> moves to #4 a2
+  k2.enabled = false
   const step4 = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now })
   assert.equal(step4.kind === 'selected' && step4.tier === 'pool_free' && step4.account.id, 'a2')
 
-  // 6. Exhaust a2 -> falls back to L2 AI Credits
-  a2.cooldowns.google = { cooldownUntil: now + 600_000, reason: 'quota', consecutiveFailures: 1 }
+  // 6. Quota-bench a2 -> falls back to L2 AI Credits
+  a2.quotas = { ...allQuotas, google: { remainingFraction: 0, resetTime: new Date(now + 600_000).toISOString(), updatedAt: now } }
   const step5 = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now })
   assert.equal(step5.kind === 'selected' && step5.tier === 'pool_credits' && step5.fallback, true)
 
-  // 7. k1 cooldown expires (even with automatic activeAccountIds.google='a2' and manualPinAt from reset) -> recovers back to #1 k1
-  delete k1.cooldownUntil
+  // 7. k1 is re-enabled (even with automatic activeAccountIds.google='a2' and manualPinAt from reset) -> recovers back to #1 k1
+  k1.enabled = true
   data.activeAccountIds = { google: 'a2' }
   data.manualPinAt = now - 5_000
   const recovered = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now: now + 1000 })
   assert.equal(recovered.kind === 'selected' && recovered.tier === 'gemini_api_key' && recovered.key.id, 'k1')
 
   // 8. Explicit manual pin: OAuth pin on anthropic survives a newer key pin, while Gemini respects latest explicit pin
-  delete a1.cooldowns.google
-  delete a2.cooldowns.google
-  delete k2.cooldownUntil
+  a1.quotas = allQuotas
+  a2.quotas = allQuotas
+  k2.enabled = true
   data.activeAccountIds = { google: 'a2', anthropic: 'a2' }
   data.manualPinAtByFamily = { google: now + 1000, anthropic: now + 1000 }
   const pinnedOAuth = resolveWaterfallRoute({ cfg, poolData: data, keyPool: keys, family: 'google', model: 'gemini-4-hydrogen', now: now + 1000 })

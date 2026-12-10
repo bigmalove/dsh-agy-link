@@ -98,16 +98,9 @@ export function settleRunFailure(
           : family
     const resetMs = parseResetDurationMs(rawErr)
     const resetIso = resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined
-    if (pool && account) {
-      if (modelScopedQuota) {
-        const bucketModel = errModel || model
-        if (bucketModel && typeof pool.recordModelFailure === 'function') {
-          pool.recordModelFailure(account.id, bucketModel, rawErr || 'model quota exhausted', resetIso)
-        }
-      } else {
-        pool.recordFailure(account.id, targetFam, rawErr || 'quota exhausted', resetIso)
-        if (targetFam !== family) pool.advanceAccount(account.id, family, model)
-      }
+    if (pool && account && !modelScopedQuota) {
+      pool.advanceAccount(account.id, targetFam, model)
+      if (targetFam !== family) pool.advanceAccount(account.id, family, model)
     }
     return { kind: 'quota', error: rawErr || 'Antigravity quota / rate limit reached' }
   }
@@ -235,7 +228,7 @@ export function settleOneShotAttemptFailure(opts: {
     }
     if (!f) return null
     if (f.kind === 'transient') return { kind: 'transient-retry', error: f.error, durationMs }
-    if (f.kind === 'quota' && geminiKeys && account) geminiKeys.recordFailure(account.id, f.error)
+    if (f.kind === 'quota' && geminiKeys && account) geminiKeys.advanceKey(account.id)
     const retryable = f.kind === 'quota'
     return retryable && canRetry
       ? { kind: 'retry', error: f.error, durationMs }

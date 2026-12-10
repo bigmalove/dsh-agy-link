@@ -276,13 +276,8 @@ export function recordCreditsFailureInData(
   if (!acc) return null
   const now = opts.now ?? Date.now()
   if (!opts.advanceOnly) {
-    const failures = (acc.creditsCooldown?.consecutiveFailures ?? 0) + 1
-    const DEPLETED_COOLDOWN_BASE_MS = 60 * 60_000
-    const DEPLETED_COOLDOWN_CAP_MS = 6 * 60 * 60_000
-    const cooldownUntil = opts.depleted
-      ? now + Math.min(DEPLETED_COOLDOWN_BASE_MS * failures, DEPLETED_COOLDOWN_CAP_MS)
-      : cooldownUntilFor(data, failures, reason, opts.serverResetTime, now)
-    acc.creditsCooldown = { cooldownUntil, reason, consecutiveFailures: failures, recordedAt: now }
+    // 429/credits cooldown timers are disabled; only zero balance on confirmed depletion.
+    if (acc.creditsCooldown) delete acc.creditsCooldown
     if (opts.depleted) {
       acc.aiCreditsBalance = 0
       acc.aiCreditsUpdatedAt = now

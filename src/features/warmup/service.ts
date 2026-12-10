@@ -122,10 +122,6 @@ export class WarmupService {
       if (fam !== 'unknown') this.pool.recordSuccess?.(account.id, fam)
       this.pool.recordModelSuccess?.(account.id, model)
     } else {
-      if (res.status === 429) {
-        const fam = modelFamilyOf(model)
-        if (fam !== 'unknown') this.pool.recordFailure?.(account.id, fam, res.error || '429 Rate Limit')
-      }
       this.history.record(manualFailureKey, now)
     }
     return {
@@ -229,9 +225,6 @@ export class WarmupService {
           this.history.record(`${identity}:${target.family}:parked:${target.model}`, now)
           this.log(`[Warmup] ${target.model} is unavailable upstream — parking ${target.family} for 24h`)
         } else {
-          if (res.status === 429) {
-            this.pool.recordFailure?.(account.id, target.family, res.error || '429 Rate Limit')
-          }
           this.history.record(target.failureKey, now)
         }
       }

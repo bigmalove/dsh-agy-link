@@ -8,33 +8,51 @@ import { shouldPollAccount } from '../../../src/common/pool-types.ts'
 import { accountKnownFamilies, isAccountFullyCooling } from '../../../src/common/quota-bench.ts'
 import { makeTempPool } from './quota-fixtures.ts'
 
-test('shouldPollAccount skips restricted accounts in background polling', () => {
-  const { dir, pool } = makeTempPool('agy-poll-gate-')
+test('shouldPollAccount keeps polling a 429-quota-benched account and only skips dead or restricted ones', () => {
+  const { pool } = makeTempPool('agy-poll-gate-')
   const healthy = pool.createAccountSlot('healthy')
-  const cooling = pool.createAccountSlot('cooling')
+  const benched = pool.createAccountSlot('benched')
   const quarantined = pool.createAccountSlot('quarantined')
+  const unlicensed = pool.createAccountSlot('unlicensed')
   const disabled = pool.createAccountSlot('disabled')
+  const future = new Date(Date.now() + 3 * 3600_000).toISOString()
 
   // healthy: pollable as-is
   assert.equal(shouldPollAccount(pool.getAccount(healthy.id)!), true)
 
-  // cooling: 429 cooldown active -> skipped until it expires
-  pool.recordFailure(cooling.id, 'google', 'RESOURCE_EXHAUSTED (code 429): quota reached. Resets in 21m25s.')
-  assert.equal(shouldPollAccount(pool.getAccount(cooling.id)!), false)
+  // quota-bench (remainingFraction 0 + future reset) is an ELIGIBILITY signal,
+  // not a polling gate: without a fresh poll the reset would never be noticed.
+  pool.updateAccountQuotas(benched.id, {
+    google: {
+      remainingFraction: 0,
+      resetTime: future,
+      weeklyFraction: 0,
+      weeklyResetTime: future,
+      updatedAt: Date.now(),
+    },
+  })
+  const benchedAccount = pool.getAccount(benched.id)!
+  assert.equal(pool.isAccountEligible(benchedAccount, 'google'), false, 'fixture: family is quota-benched')
+  assert.equal(shouldPollAccount(benchedAccount), true, 'a benched account must keep polling for its reset')
+
+  // A 429 writes no cooldown at all, so it must never stop the poller either.
+  pool.recordFailure(healthy.id, 'google', 'RESOURCE_EXHAUSTED (code 429): quota reached. Resets in 21m25s.')
+  const failedAccount = pool.getAccount(healthy.id)!
+  assert.equal(failedAccount.cooldowns?.google, undefined, '429 cooldowns are disabled')
+  assert.equal(shouldPollAccount(failedAccount), true)
 
   // quarantined: invalid_grant -> skipped until re-auth
   pool.markAuthRequired(quarantined.id, 'invalid_grant')
   assert.equal(shouldPollAccount(pool.getAccount(quarantined.id)!), false)
 
+  // summary refusal (no license) -> skipped until retryAfter
+  pool.noteQuotaUnavailable(unlicensed.id, { reason: 'no_license', since: Date.now(), retryAfter: Date.now() + 3_600_000 })
+  assert.equal(shouldPollAccount(pool.getAccount(unlicensed.id)!), false)
+
   // disabled: skipped
   const dis = pool.getAccount(disabled.id)!
   dis.enabled = false
   assert.equal(shouldPollAccount(dis), false)
-
-  // expired cooldown becomes pollable again
-  const cd = pool.getAccount(cooling.id)!.cooldowns.google!
-  cd.cooldownUntil = Date.now() - 1
-  assert.equal(shouldPollAccount(pool.getAccount(cooling.id)!), true)
 })
 
 test('shouldReleaseOrphanedCooldown never fires for an account that never had an Argon bucket', () => {
@@ -92,12 +110,13 @@ test('shouldReleaseOrphanedCooldown never fires for an account that never had an
   }), false)
 })
 
-test('a cooldown-only Argon family is not a known family and never makes the account "fully cooling"', () => {
+test('a 429 on an Argon-less account leaves no phantom Argon state and never makes the account "fully cooling"', () => {
   // Live 2026-12-04: `jack` (free tier, catalog = gemini-4-hydrogen only) had a
   // leftover `cooldowns.argon` from a role model it can never serve. The card
   // rendered "Argon · — · 冷却中" forever because a bare cooldown was treated
-  // as evidence of the family.
-  const { dir, pool } = makeTempPool('agy-argon-phantom-')
+  // as evidence of the family. 429 cooldowns are now removed entirely, so the
+  // phantom state can no longer be created in the first place.
+  const { pool } = makeTempPool('agy-argon-phantom-')
   const acc = pool.createAccountSlot('free-phantom')
   pool.updateAccountQuotas(acc.id, {
     google: {
@@ -112,9 +131,10 @@ test('a cooldown-only Argon family is not a known family and never makes the acc
   pool.recordFailure(acc.id, 'argon', 'Individual quota reached. Please upgrade your subscription.', new Date(Date.now() + 48 * 3_600_000).toISOString())
 
   const stored = pool.getAccount(acc.id)!
-  assert.ok(stored.cooldowns.argon, 'the stale cooldown exists (fixture precondition)')
+  assert.equal(stored.cooldowns?.argon, undefined, 'a 429 must not create an Argon cooldown')
   assert.deepEqual(accountKnownFamilies(stored), ['google'], 'argon must not be a known family without an Argon book')
-  assert.equal(isAccountFullyCooling(stored, Date.now()), false, 'a phantom argon cooldown must not paint the whole account as cooling')
+  assert.equal(isAccountFullyCooling(stored, Date.now()), false, 'the account must never be painted as cooling by a 429')
+  assert.equal(pool.isAccountEligible(stored, 'google'), true)
 
   // Real Argon evidence keeps the family: a dedicated quota bucket is enough.
   const pro = pool.createAccountSlot('pro-argon')

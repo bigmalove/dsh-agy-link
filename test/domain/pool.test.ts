@@ -141,7 +141,7 @@ test('loading legacy primary aliases never rewrites account data for localizatio
   assert.equal(reloaded.defaultAlias, false)
 })
 
-test('Sequential Drain: family-scoped rate limit fallback', () => {
+test('Sequential Drain: family-scoped 429 rotates the pointer without locking any account', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-pool-drain-'))
   const pool = new AccountPoolManager(dir)
   const accA = pool.getAccounts()[0]!
@@ -161,22 +161,25 @@ test('Sequential Drain: family-scoped rate limit fallback', () => {
   // Gemini requests still use Account A (family isolation!)
   assert.equal(pool.selectAccount('google')?.id, accA.id)
 
-  // Account B hits 429 on Claude with a future reset time
+  // Account B hits 429 on Claude with a future reset time: no cooldown is stored,
+  // so the advance converges back onto the Google anchor (Account A) instead of
+  // dead-ending the family.
   const futureReset = new Date(Date.now() + 300_000).toISOString()
   pool.recordFailure(accB.id, 'anthropic', '429 Rate Limit', futureReset)
+  assert.equal(pool.getAccount(accB.id)!.cooldowns.anthropic, undefined)
+  assert.equal(pool.selectAccount('anthropic')?.id, accA.id)
 
-  // Claude requests fail over to Account C!
-  assert.equal(pool.selectAccount('anthropic')?.id, accC.id)
-
-  // Account C hits 429 on Claude
+  // Account C hits 429 on Claude: still no cooldown is written, so the ring keeps going
   pool.recordFailure(accC.id, 'anthropic', '429 Rate Limit')
+  for (const id of [accA.id, accB.id, accC.id]) {
+    assert.equal(pool.getAccount(id)!.cooldowns.anthropic, undefined, '429 never writes a family cooldown')
+    assert.equal(pool.explainIneligibility(pool.getAccount(id)!, 'anthropic'), null, 'no account is locked out')
+  }
+  assert.notEqual(pool.selectAccount('anthropic'), null, 'the pool keeps rotating instead of dead-ending')
+  assert.equal(pool.getEarliestResetCountdown('anthropic'), null, 'no cooldown means no reset countdown')
 
-  // All accounts are in cooldown for Claude
-  assert.equal(pool.selectAccount('anthropic'), null)
-  const countdown = pool.getEarliestResetCountdown('anthropic')
-  assert.ok(typeof countdown === 'number' && countdown > 0)
-
-  // Clearing cooldown on Account A restores it
+  // The ring converges back on Account A (cyclic advance off the last 429).
+  assert.equal(pool.selectAccount('anthropic')?.id, accA.id)
   pool.clearCooldown(accA.id, 'anthropic')
   assert.equal(pool.selectAccount('anthropic')?.id, accA.id)
 })
@@ -246,22 +249,19 @@ test('parseResetDurationMs parses various rate limit durations', () => {
   assert.equal(parseResetDurationMs('regular error message without reset info'), undefined)
 })
 
-test('recordFailure parses reset duration from error text and sets safety buffer', () => {
+test('recordFailure ignores the reset duration in the error text and arms no cooldown', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-pool-reset-'))
   const pool = new AccountPoolManager(dir)
   const accA = pool.getAccounts()[0]!
 
   // Record failure with reset text
   const errText = 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 21m25s.'
-  const t0 = Date.now()
   pool.recordFailure(accA.id, 'google', errText)
 
-  const cd = pool.getAccount(accA.id)?.cooldowns.google
-  assert.ok(cd)
-  // Expected cooldown = now + 1285s + 10s buffer
-  const expectedMin = t0 + 1295 * 1000 - 500
-  const expectedMax = t0 + 1295 * 1000 + 5000
-  assert.ok(cd.cooldownUntil >= expectedMin && cd.cooldownUntil <= expectedMax)
+  const after = pool.getAccount(accA.id)!
+  assert.equal(after.cooldowns.google, undefined, '429 cooldowns are disabled, reset text included')
+  assert.equal(pool.explainIneligibility(after, 'google'), null)
+  assert.equal(pool.getEarliestResetCountdown('google'), null)
 })
 
 import { getAccountHealth } from '../../src/common/pool-types.ts'
@@ -354,8 +354,9 @@ test('resetAccountIdentity clears identity-bound state on external re-login', ()
   const flagged = pool.getAccount(acc.id)!
   assert.equal(flagged.email, 'old.account@gmail.com')
   assert.equal(flagged.authRequired, true)
-  assert.ok(flagged.cooldowns.google)
+  assert.equal(flagged.cooldowns.google, undefined, '429 no longer writes a cooldown')
   assert.ok(flagged.quotas.google)
+  assert.equal(pool.explainIneligibility(flagged, 'google'), 'auth', 'the auth flag is the only remaining blocker')
   assert.equal(shouldPollAccount(flagged), false)
 
   // External re-login detected from logs → full identity reset.
@@ -516,7 +517,8 @@ test('proactive rotation benches a 4% account before it dies (2026-10-17 inciden
 test('explainIneligibility separates quota rotation from cooldown, and clear-cooldown can lift it', () => {
   // Regression: every ineligible account used to be reported as "in cooldown",
   // and the advertised remedy `/agy clear-cooldown` only deleted cooldowns — so
-  // a quota-benched account produced the same error forever.
+  // a quota-benched account produced the same error forever. 429 cooldowns are
+  // gone, which leaves the quota bench as the only rotation reason to word.
   const dir = mkdtempSync(join(tmpdir(), 'agy-pool-quota-bench-'))
   const pool = new AccountPoolManager(dir)
   const acc = pool.getAccounts()[0]!
@@ -538,9 +540,11 @@ test('explainIneligibility separates quota rotation from cooldown, and clear-coo
   const countdown = pool.getEarliestAvailableCountdown('google')
   assert.ok(countdown !== null && countdown > 1.9 * 3600_000 && countdown <= 2 * 3600_000)
 
-  // A real 429 is a different reason, so the adapter can word its hint correctly.
-  pool.recordFailure(acc.id, 'anthropic', '429 Rate Limit', reset)
-  assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'anthropic'), 'cooldown')
+  // A 429 no longer registers as an ineligibility reason at all: the drained
+  // snapshot keeps reporting 'quota' (and never 'cooldown') after the failure.
+  pool.recordFailure(acc.id, 'google', '429 Rate Limit', reset)
+  assert.equal(pool.getAccount(acc.id)!.cooldowns.google, undefined)
+  assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google'), 'quota')
 
   // An account without Argon access reports 'unsupported', never 'quota' or 'cooldown'
   assert.equal(pool.explainIneligibility(acc, 'argon'), 'unsupported')
@@ -821,11 +825,16 @@ test('getEarliestAvailableCountdown reports quota-window resets, not just cooldo
   const eta = pool.getEarliestAvailableCountdown('google')
   assert.ok(eta !== null && eta > 25 * 60_000 && eta <= 31 * 60_000, `expected ~30m ETA, got ${String(eta)}`)
   assert.equal(pool.getEarliestResetCountdown('google'), null, 'the cooldown-only view still sees nothing')
-  // A cooling account with a nearer reset wins over a far quota reset.
+  // A second drained account with a nearer reset wins over a far quota reset.
+  // (429 cooldowns never contribute to the ETA any more.)
   const other = pool.createAccountSlot('Second')
+  pool.updateAccountQuotas(other.id, {
+    google: { remainingFraction: 0, resetTime: iso(now + 2 * 60_000), weeklyFraction: 0.5, weeklyResetTime: iso(now + 5 * 86_400_000) },
+  })
   pool.recordFailure(other.id, 'google', 'RESOURCE_EXHAUSTED (code 429). Resets in 2m0s.')
   const eta2 = pool.getEarliestAvailableCountdown('google')
-  assert.ok(eta2 !== null && eta2 <= 3 * 60_000, `expected the cooldown to win, got ${String(eta2)}`)
+  assert.ok(eta2 !== null && eta2 <= 3 * 60_000, `expected the quota reset to win, got ${String(eta2)}`)
+  assert.equal(pool.getEarliestResetCountdown('google'), null)
 })
 
 test('a partial pool.json (missing cooldowns/quotas) is normalized instead of throwing', () => {
@@ -1186,7 +1195,7 @@ test('concurrent sessions isolate google (Neon) vs argon rotation, cooling, and 
   assert.equal(pool.getActiveAccountId('argon'), acc1.id)
 })
 
-test('shouldPollAccount polls until ALL known quota families are in active cooldown', () => {
+test('shouldPollAccount keeps polling: 429 cooldowns never stop unattended refreshes', () => {
   const now = Date.now()
   const base = {
     id: 'acc-poll',
@@ -1194,37 +1203,33 @@ test('shouldPollAccount polls until ALL known quota families are in active coold
     dir: '',
     enabled: true,
     createdAt: 1,
+    cooldowns: {},
   }
+  const cd = { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 }
 
-  // Only Google is cooling, while Argon is healthy -> keep polling so healthy families refresh.
+  // Only Google is drained, Argon healthy -> keep polling so healthy families refresh.
   assert.equal(shouldPollAccount({
     ...base,
-    cooldowns: { google: { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 } },
+    cooldowns: { google: cd },
     quotas: {
       google: { remainingFraction: 0, updatedAt: now },
       argon: { weeklyFraction: 1, updatedAt: now },
     },
   }), true)
 
-  // Every known family is in active cooldown -> skip unattended poll.
+  // Even if every family carries a residual 429 timer, polling continues.
   assert.equal(shouldPollAccount({
     ...base,
-    cooldowns: {
-      google: { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 },
-      argon: { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 },
-    },
+    cooldowns: { google: cd, argon: { ...cd } },
     quotas: {
       google: { remainingFraction: 0, updatedAt: now },
       argon: { weeklyFraction: 0, updatedAt: now },
     },
-  }), false)
+  }), true)
 
-  // Empty quotas fallback: any active cooldown stops unattended polling.
-  assert.equal(shouldPollAccount({
-    ...base,
-    cooldowns: { google: { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 } },
-    quotas: {},
-  }), false)
+  // The remaining skip rules are the real gates: disabled and auth-required accounts.
+  assert.equal(shouldPollAccount({ ...base, enabled: false, quotas: {} }), false)
+  assert.equal(shouldPollAccount({ ...base, authRequired: true, quotas: {} }), false)
 })
 
 test('deleting acc_primary sets primaryDismissed, removes stale primary files, and stays deleted across reloads and cross-process persists', () => {

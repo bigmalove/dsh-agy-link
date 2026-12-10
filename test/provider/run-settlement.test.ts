@@ -38,15 +38,15 @@ test('effort refusal is reported before quota, with no pool change', () => {
   assert.deepEqual(d.calls, [])
 })
 
-test('hard quota cools the error model family and advances when it differs', () => {
+test('hard quota advances the error model family without setting cooldown and advances requested family when it differs', () => {
   const d = poolDouble()
   const out = settleRunFailure(d.pool, account, 'google', 'gemini-3-flash', facts('RESOURCE_EXHAUSTED for model claude-sonnet-4-5 "model": "claude-sonnet-4-5"'))
   assert.equal(out?.kind, 'quota')
-  assert.deepEqual(d.calls.map((c) => c.slice(0, 3)), [['recordFailure', 'acc_b', 'anthropic'], ['advanceAccount', 'acc_b', 'google']])
-  // Without a parseable error model the requested family is used and nothing advances.
+  assert.deepEqual(d.calls.map((c) => c.slice(0, 3)), [['advanceAccount', 'acc_b', 'anthropic'], ['advanceAccount', 'acc_b', 'google']])
+  // Without a parseable error model the requested family advances once without cooling down.
   const d2 = poolDouble()
   settleRunFailure(d2.pool, account, 'google', undefined, facts('RESOURCE_EXHAUSTED'))
-  assert.deepEqual(d2.names(), ['recordFailure'])
+  assert.deepEqual(d2.names(), ['advanceAccount'])
   assert.equal(d2.calls[0]![2], 'google')
 })
 

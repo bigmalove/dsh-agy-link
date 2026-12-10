@@ -461,13 +461,10 @@ export class PoolAdmin {
     this.deps.persist()
   }
 
-  /** Record a 429 that belongs to ONE model's own bucket (never the family). */
-  recordModelFailure(id: string, model: string, reason: string, serverResetTime?: string): void {
+  /** 429 model-scoped cooldowns are disabled: clear any stale bucket without locking the model. */
+  recordModelFailure(id: string, model: string, _reason: string, _serverResetTime?: string): void {
     const acc = this.account(id)
-    const data = this.deps.getData()
-    if (!acc) return
-    applyModelFailure(acc, model, reason, serverResetTime, data)
-    this.deps.persist()
+    if (acc && clearModelCooldown(acc, model)) this.deps.persist()
   }
 
   /** Clear one model's cooldown after a successful call on it. */
@@ -476,13 +473,15 @@ export class PoolAdmin {
     if (acc && clearModelCooldown(acc, model)) this.deps.persist()
   }
 
-  /** Records a rate-limit / 429 error and sets cooldown for the requested model family. */
-  recordFailure(id: string, family: ModelFamily, reason: string, serverResetTime?: string): void {
+  /**
+   * 429 cooldowns are disabled: never lock the account/family in cooldown.
+   * Still rotates the active pointer to another eligible account if one exists.
+   */
+  recordFailure(id: string, family: ModelFamily, reason: string, _serverResetTime?: string): void {
     const data = this.deps.getData()
     const acc = this.account(id)
     if (!acc) return
     acc.cooldowns ??= {}
-    const now = Date.now()
     const thirdPartyErr = isThirdPartyQuotaError(reason)
     const thirdPartyRedirect = (family === 'google' || family === 'argon') && thirdPartyErr
     const effectiveFamily: ModelFamily = thirdPartyRedirect ? 'anthropic' : family
@@ -490,13 +489,10 @@ export class PoolAdmin {
       thirdPartyErr && (effectiveFamily === 'anthropic' || effectiveFamily === 'openai')
         ? (effectiveFamily === 'anthropic' ? 'openai' : 'anthropic')
         : undefined
-    const prev = effectiveFamilyCooldown(acc, effectiveFamily)
-    const failures = (prev?.consecutiveFailures ?? 0) + 1
-    const entry = { cooldownUntil: cooldownUntilFor(data, failures, reason, serverResetTime, now), reason, consecutiveFailures: failures, recordedAt: now }
-    acc.cooldowns[effectiveFamily] = entry
-    if (thirdPartyPeer) acc.cooldowns[thirdPartyPeer] = { ...entry }
     const peer = thirdPartyRedirect ? undefined : sharedArgonPeerFamily(acc, effectiveFamily)
-    if (peer) acc.cooldowns[peer] = { ...entry }
+    delete acc.cooldowns[effectiveFamily]
+    if (thirdPartyPeer) delete acc.cooldowns[thirdPartyPeer]
+    if (peer) delete acc.cooldowns[peer]
     // Only fall back to `lastActiveAccountId` for google (or folded argon).
     const owns = (fam: ModelFamily): boolean => {
       const p = data.activeAccountIds?.[fam]

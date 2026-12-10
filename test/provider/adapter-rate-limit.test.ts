@@ -340,7 +340,7 @@ test('a post-tool quota failure fails over inside the same step (no dead replay)
     const spawns = readFileSync(invocationFile, 'utf8').split('\n').filter(Boolean).length
     assert.equal(spawns, 2, 'exactly one failover spawn')
     const primary = pool.getAccounts()[0]!
-    assert.ok((primary.cooldowns.google?.cooldownUntil ?? 0) > Date.now(), 'the spent account must be cooled')
+    assert.equal(primary.cooldowns.google, undefined, '429 cooldown is disabled; spent account stays unlocked')
     assert.equal(pool.getPoolData().lastActiveAccountId, second.id, 'the failover spawn must use the next account')
   } finally {
     process.env.FAKE_AGY_MODE = prevMode
@@ -404,10 +404,9 @@ test('hard quota refusal cools the spent account and hands the retry to the next
     assert.equal(finish.reason.kind, 'error')
     assert.equal(finish.reason.failure?.code, Err.RATE_LIMIT, 'hard quota must use the retryable code')
     const primary = pool.getAccounts()[0]!
-    // Spent account left rotation...
-    assert.ok((primary.cooldowns.google?.cooldownUntil ?? 0) > Date.now(), 'hard quota must cool the account down')
-    // ...and the pointer already moved on, so the retry lands on the next one.
-    assert.equal(pool.getPoolData().lastActiveAccountId, second.id)
+    // 429 cooldown is disabled: neither account is locked out even after both hit quota.
+    assert.equal(primary.cooldowns.google, undefined, '429 cooldown is disabled')
+    assert.equal(second.cooldowns.google, undefined, '429 cooldown is disabled on failover account')
   } finally {
     process.env.FAKE_AGY_MODE = prevMode
   }

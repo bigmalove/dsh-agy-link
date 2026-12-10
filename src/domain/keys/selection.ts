@@ -44,11 +44,10 @@ export function emptyGeminiKeyPool(): StoredGeminiKeyPool {
 
 export function explainGeminiKeyIneligibility(
   key: StoredGeminiKey,
-  now = Date.now(),
+  _now = Date.now(),
 ): GeminiKeyIneligibilityReason | null {
   if (!key.enabled || key.apiKey.trim() === '') return 'disabled'
   if (key.authInvalid === true) return 'auth'
-  if (typeof key.cooldownUntil === 'number' && key.cooldownUntil > now) return 'cooldown'
   return null
 }
 
@@ -107,39 +106,27 @@ export function nextGeminiKeyAfter(
   return ordered[0]
 }
 
-/** Compute cooldown expiry timestamp for a rate-limited / failed Gemini API Key. */
+/** 429 cooldowns are disabled for Gemini API Keys: always return `now`. */
 export function geminiKeyCooldownUntil(
-  consecutiveFailures: number,
-  serverResetTime?: string,
+  _consecutiveFailures: number,
+  _serverResetTime?: string,
   now = Date.now(),
 ): number {
-  const parsedDuration = parseResetDurationMs(serverResetTime || '')
-  if (parsedDuration && parsedDuration > 0) {
-    return now + parsedDuration + 5_000
-  }
-  if (serverResetTime) {
-    const parsed = Date.parse(serverResetTime)
-    if (!Number.isNaN(parsed) && parsed > now) return parsed + 5_000
-  }
-  const idx = Math.min(Math.max(1, Math.trunc(consecutiveFailures)) - 1, KEY_COOLDOWN_SCHEDULE_MS.length - 1)
-  return now + Math.min(KEY_COOLDOWN_SCHEDULE_MS[idx]!, MAX_KEY_COOLDOWN_MS)
+  return now
 }
 
-/** Earliest remaining ms until any enabled non-invalid Gemini Key cools down. */
+/** Earliest remaining ms until any enabled non-invalid Gemini Key is available (0 immediately; cooldowns disabled). */
 export function earliestGeminiKeyAvailableCountdown(
   keys: readonly StoredGeminiKey[],
-  now = Date.now(),
+  _now = Date.now(),
   avoidAccountIds?: readonly string[],
 ): number | null {
   const avoid = new Set(avoidAccountIds ?? [])
-  let earliest: number | null = null
   for (const k of keys) {
     if (!k.enabled || k.apiKey.trim() === '' || k.authInvalid === true || isKeyAvoided(k, avoid)) continue
-    if (typeof k.cooldownUntil !== 'number' || k.cooldownUntil <= now) return 0
-    const rem = k.cooldownUntil - now
-    if (earliest === null || rem < earliest) earliest = rem
+    return 0
   }
-  return earliest
+  return null
 }
 
 export function toGeminiKeySummary(key: StoredGeminiKey, maskFn: (raw: string) => string): GeminiKeySummary {

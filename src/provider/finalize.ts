@@ -240,8 +240,8 @@ function rotateGeminiKeyOnFailure(input: FinalizeInput, failure: AttemptFailure)
     return
   }
   const transientBurst = !qf && isTransientBurstRateLimit(input.rawErrText)
-  if (!qf?.cooledInLive && !transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || failure.code === Err.QUOTA || Boolean(qf))) {
-    geminiKeys.recordFailure(account.id, failure.message, serverResetTime)
+  if (!transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || failure.code === Err.QUOTA || Boolean(qf))) {
+    geminiKeys.advanceKey(account.id)
     return
   }
   const shouldRotate =
@@ -277,10 +277,10 @@ function rotateCreditsOnFailure(input: FinalizeInput, failure: AttemptFailure): 
   if (unrecog && typeof (pool as { markModelUnsupported?: (id: string, m: string) => void }).markModelUnsupported === 'function') {
     ;(pool as { markModelUnsupported: (id: string, m: string) => void }).markModelUnsupported(account.id, unrecog)
   }
-  if (!outcome.aborted && !qf?.cooledInLive && (depleted || (!transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || Boolean(qf))))) {
+  if (!outcome.aborted && (depleted || (!transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || Boolean(qf))))) {
     pool.recordCreditsFailure?.(account.id, failure.message, {
       depleted,
-      ...(serverResetTime !== undefined ? { serverResetTime } : {}),
+      advanceOnly: !depleted,
       useG1CreditsGlobal,
       family: targetFamily,
     })
@@ -339,17 +339,9 @@ function rotateOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
     cachedFrac > 0.5 &&
     !/individual quota reached|exhausted your capacity|ai credits/i.test(input.rawErrText)
   if (account && !outcome.aborted && !transientBurst && !likelyPromptWafBare429 && (looksLikeHardRateLimit(input.rawErrText) || Boolean(qf))) {
-    if (modelScoped) {
-      // Model-scoped 429 (e.g. image model): pause ONLY that model without
-      // advancing the family's sticky pointer.
-      const errModel = extractQuotaErrorModel(qf?.rawErrorText ?? '') ?? extractQuotaErrorModel(input.rawErrText) ?? extractQuotaErrorModel(failure.message) ?? input.activeModel
-      if (errModel && typeof pool?.recordModelFailure === 'function') {
-        pool.recordModelFailure(account.id, errModel, failure.message, serverResetTime)
-      }
-    } else {
-      if (!qf?.cooledInLive) {
-        pool?.recordFailure(account.id, targetFamily, failure.message, serverResetTime)
-      }
+    if (!modelScoped) {
+      // 429 cooldowns are disabled: rotate to another account if one exists without locking out this account.
+      pool?.advanceAccount(account.id, targetFamily, input.activeModel)
       if (qf?.crossFamily) {
         pool?.advanceAccount(account.id, family, input.activeModel)
       }
