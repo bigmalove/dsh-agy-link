@@ -560,7 +560,7 @@ export class AgyAdapter extends LlmAdapter {
       askBridge: !isAux && cfg.askQuestionBridge ? (this.deps.getAskBridge?.() ?? null) : null,
       cfg, bin, permissionMode: agyPermissionMode, sessionKey, workspaceRoot, isAux,
       isBackgroundAux: isCompaction || isTitle || isReview || isCustomAux,
-      account, prompt, model, activeModel, effort,
+      account, prompt, ...(plan.seedPrompts?.length ? { seedPrompts: plan.seedPrompts } : {}), model, activeModel, effort,
       addDirs: plan.addDirs, persistBinding, binding, messages,
       newlySentImageIds: plan.newlySentImageIds, systemWatermarks: plannedWatermarks(plan),
       freshPromptPlan: (cfg.forwardSystemPrompt || hostToolMode) ? () => planPrompt(true) : undefined,

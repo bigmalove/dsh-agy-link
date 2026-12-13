@@ -174,6 +174,8 @@ export interface AttemptInput {
   isBackgroundAux?: boolean
   account: ManagedAccount | undefined
   prompt: string
+  /** Optional pre-turn seed prompts to feed sequentially before `prompt` (chunked overflow mode). */
+  seedPrompts?: readonly string[]
   model: string
   activeModel: string
   effort: string | undefined

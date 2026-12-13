@@ -87,6 +87,13 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
   agyPreserveCompactionPrompt?: boolean
   /** Never spill context/system digests to `.md` pointer files; inline-trim to the budget. */
   agyInlineContextOnly?: boolean
+  /**
+   * Strategy when a history digest exceeds the single-message budget:
+   * - 'chunked': feed older history chunks in earlier turns of the same agy session (no tools needed, lossless).
+   * - 'archive': spill older history intact into a `.txt` archive file mounted via `--add-dir` for `read_file`.
+   * - 'inline': legacy inline-only trim keeping the newest turns within one message.
+   */
+  agyOverflowContextMode?: 'chunked' | 'archive' | 'inline'
   /** Let an auxiliary call with tools mint a step-scoped standalone host-handoff bridge. */
   agyEnableAuxTools?: boolean
 }

@@ -1,13 +1,7 @@
 // Run an attempt through the persistent ACP pool and share the CLI recording lifecycle.
 // Slice stderr and logs at the offsets captured before the prompt so a prior
 // turn's errors cannot affect the current turn's failure classification.
-import {
-  Err,
-  extractAgyQuotaBanner,
-  isNonConsumableResultError,
-  raceAbort,
-  type AgyEvent,
-} from '../../common/types.ts'
+import { Err, extractAgyQuotaBanner, isNonConsumableResultError, raceAbort, type AgyEvent } from '../../common/types.ts'
 import { logSize, readLogSlice } from '../../host/agy-log.ts'
 import type { RunRecording } from '../../host/recording.ts'
 import { ensureIsolatedKeychain } from '../../host/runner.ts'
@@ -45,6 +39,7 @@ import { reportAcpCacheTurn } from './cache-turn.ts'
 import { bindAcpPermissionBridge, bindInteractiveKeepalive, FIRST_OUTPUT_GATE_MS, firstLine, formatScheduleReleaseNotice, loadInlineAcpImages, maybeWarnRestrictedSubagent, mergeAddDirs, resolveAcpPromptBudgets } from './turn-format.ts'
 import { createBackgroundWaitMonitor, persistInterimAcpBinding } from './bg-wait-notice.ts'
 import { healAcpAuthOnce, isAcpPreStreamAuthError } from './auth-heal.ts'
+import { runAcpSeedChunks } from './seed-chunks.ts'
 
 /** Drive one prompt and classify what happened. Never settles, never cleans up. */
 async function runAcpPrompt(opts: {
@@ -219,6 +214,7 @@ async function runAcpPrompt(opts: {
         ...(input.signal ? { signal: input.signal } : {}),
         onUpdate: handleAcpUpdate,
       })
+    if (input.seedPrompts?.length) await runAcpSeedChunks({ deps, input, proc, sid, idleMs, maxTurnMs })
     let result = await runOnePrompt(prompt, true)
     flushBannerGate()
     subTracker?.flush()

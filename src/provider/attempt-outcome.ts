@@ -59,6 +59,7 @@ import {
   type SpawnPlan,
 } from './attempt.ts'
 import { startAttemptProcess, type SpawnedAttempt } from './attempt-spawn.ts'
+import { seedCliConversationChunks } from './cli-seed.ts'
 
 function describeDispatchTimeoutNotice(cfg: PluginConfig, attempt: number, maxAttempts: number, backoffMs: number): string {
   return '[agy] 等待 agy 凭据槽已超过 ' + cfg.dispatchTimeoutMinutes + ' 分钟，正在重新排队（' +
@@ -561,6 +562,16 @@ export async function* runAgyAttempt(
         deps.clearInFlightPrompt(input.sessionKey, attemptInput.prompt)
         throw new LlmError('Unable to restore the full prompt after ACP session reset', Err.PROCESS_EXIT)
       }
+    }
+  }
+  if (attemptInput.seedPrompts && attemptInput.seedPrompts.length > 0) {
+    try {
+      const seededCid = await seedCliConversationChunks(deps, attemptInput)
+      attemptInput.binding = { ...(attemptInput.binding ?? { lastMessageCount: 0, updatedAt: Date.now(), model: attemptInput.activeModel }), conversationId: seededCid }
+    } catch (err) {
+      slot.releaseOnce()
+      deps.clearInFlightPrompt(attemptInput.sessionKey, attemptInput.prompt)
+      throw err
     }
   }
   // Allocate the CLI recorder + conversation snapshot ONLY when CLI actually runs

@@ -9,11 +9,16 @@ export const CONTEXT_FILE_TTL_MS = 86_400_000
 
 /** Stable content paths keep identical in-flight requests identical for steer
  * detection. Atomic replacement also refreshes the lifetime of a re-sent file. */
-export async function writeContextTransferFile(sessionKey: string, body: string): Promise<string | null> {
+export async function writeContextTransferFile(
+  sessionKey: string,
+  body: string,
+  ext: 'md' | 'txt' = 'md',
+): Promise<string | null> {
   const dir = join(stateDir(), 'context-transfer')
+  const suffix = ext === 'txt' ? '.txt' : '.md'
   const hash = createHash('sha256').update(JSON.stringify(sessionKey)).update(body).digest('hex')
-  const file = join(dir, hash + '.md')
-  const temp = atomicTmpPath(file) + '.md'
+  const file = join(dir, hash + suffix)
+  const temp = atomicTmpPath(file) + suffix
   try {
     await mkdir(dir, { recursive: true })
     await sweepDir(dir, CONTEXT_FILE_TTL_MS)

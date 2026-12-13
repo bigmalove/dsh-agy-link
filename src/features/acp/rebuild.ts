@@ -47,7 +47,7 @@ export async function rebuildAcpSession(opts: {
   if (input.freshPromptPlan) {
     const fresh = await input.freshPromptPlan()
     Object.assign(input, {
-      prompt: fresh.prompt, addDirs: fresh.addDirs, stagedImages: fresh.stagedImages,
+      prompt: fresh.prompt, seedPrompts: fresh.seedPrompts, addDirs: fresh.addDirs, stagedImages: fresh.stagedImages,
       newlySentImageIds: fresh.newlySentImageIds,
       systemWatermarks: plannedWatermarks(fresh),
     })

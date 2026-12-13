@@ -12,6 +12,7 @@ import type { ManagedAccount } from '../common/pool-types.ts'
 import { resolvePromptBinding, type PromptPlanDeps } from './prompt-binding.ts'
 export type { ActiveRunView, PromptPlanDeps } from './prompt-binding.ts'
 import { protectTrailingRequest } from './live-last-request.ts'
+import { splitDigestForChunkedSeeding } from './chunked-seed.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
 import { lineageBindingKey, type SessionBinding } from '../host/sessions.ts'
 import type { CompactionNotice } from '../common/compaction.ts'
@@ -51,6 +52,8 @@ export interface PromptPlanInput {
 
 export interface PromptPlan extends SystemWatermarks {
   prompt: string
+  /** Optional pre-turn seed prompts to feed sequentially before `prompt` (chunked overflow mode). */
+  seedPrompts?: string[]
   /** Roots added because the prompt staged images (mirrors the old stagedDirs). */
   stagedDirs: string[]
   /** Final --add-dir list (workspace root + stagedDirs, deduped). */
@@ -88,6 +91,34 @@ function bridgeRouting(server: string, tools: NonNullable<AgyGenerateOptions['to
 }
 
 type DigestMode = 'none' | 'first' | 'foreign'
+type EffectiveOverflowMode = 'default' | 'inline' | 'archive' | 'chunked'
+
+function resolveOverflowMode(options: AgyGenerateOptions): EffectiveOverflowMode {
+  if (options.agyOverflowContextMode === 'chunked' || options.agyOverflowContextMode === 'archive' || options.agyOverflowContextMode === 'inline') {
+    return options.agyOverflowContextMode
+  }
+  return options.agyInlineContextOnly === true ? 'inline' : 'default'
+}
+
+function prepareRoutingAndSystem(
+  input: PromptPlanInput,
+  bindingForDelta: SessionBinding | undefined,
+): { routing: string; delta: ReturnType<typeof systemDelta> | undefined; reservedSystemBytes: number } {
+  const { options, cfg, ctx } = input
+  const { isAux } = ctx
+  const hostToolMode = needsHostToolProtocol(options, isAux)
+  const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
+  const toolChoiceHint = !isAux || hostToolMode ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
+  const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
+  const routing = bridgeHint + toolChoiceHint + subagentHint
+  const forward = ((cfg.forwardSystemPrompt || hostToolMode) && (!isAux || hostToolMode)) || ctx.isReview || ctx.isTitle
+    || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
+    || (options.agyPreserveCompactionPrompt === true && typeof options.system === 'string' && options.system.trim() !== '')
+  const delta = forward ? systemDelta(options.system, options.messages, cfg.cloakSystemPrompt, !isAux, bindingForDelta) : undefined
+  const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
+  const reservedSystemBytes = utf8Bytes(routing) + utf8Bytes(prefix) + (prefix !== '' ? 4 : 0)
+  return { routing, delta, reservedSystemBytes }
+}
 
 /** Index of the last assistant message plus the user/tool messages after it. */
 function trailingSpanOf(messages: readonly Message[]): { lastAssistantIdx: number; trailingUser: Message[] } {
@@ -149,23 +180,30 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   // conversation back over the session's binding (issue #275).
   if (resolvedBinding.foreignOneShot === true) persistBinding = false
   const stagedDirs: string[] = []
+  const overflowMode = resolveOverflowMode(options)
+  const bindingForDelta = persistBinding ? binding : undefined
+  const { routing, delta, reservedSystemBytes } = prepareRoutingAndSystem(input, bindingForDelta)
   const branch = buildBranchPrompt({
     options, cfg, ctx, translateSession, isTranslateSession, isImage, binding, lastAssistantIdx, messages,
   })
   let prompt = branch.prompt
   const leadingSlash = !isAux && !isImage && !isTranslateSession ? extractLeadingAgySlash(prompt) : null
   if (leadingSlash) prompt = leadingSlash.rest
+  const slashBytes = leadingSlash ? utf8Bytes(leadingSlash.commandLine) + 2 : 0
 
   let historicalStagedIds: string[] = []
   let coveredHistory = false
+  let seedPrompts: string[] = []
   if (branch.digest !== 'none') {
     const digestRes = await applyContextDigest({
       mode: branch.digest, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps,
-      inlineOnly: options.agyInlineContextOnly === true,
+      overflowMode,
+      systemReservedBytes: overflowMode === 'chunked' || overflowMode === 'archive' ? reservedSystemBytes + slashBytes : 0,
     })
     prompt = digestRes.prompt
     historicalStagedIds = digestRes.stagedIds
     coveredHistory = digestRes.coveredHistory
+    seedPrompts = digestRes.seedPrompts
   }
 
   const newlySentImageIds: string[] = [...historicalStagedIds]
@@ -181,35 +219,18 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     newlySentImageIds.push(...staged.stagedIds)
     stagedImages.push(...staged.stagedImages)
   }
-  // A host-tool protocol step (including an aux call that opted into tools)
-  // needs its toolChoice directive and system prompt even when the global
-  // mcpBridge / forwardSystemPrompt switches are off.
-  const hostToolMode = needsHostToolProtocol(options, isAux)
-  const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
-  const toolChoiceHint = !isAux || hostToolMode ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
-  const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
-  const routing = bridgeHint + toolChoiceHint + subagentHint
-  // A host-declared auxiliary purpose (issue #262) gets its system slot only
-  // when it explicitly supplied one: dsh-timeline's level-0 report forbids
-  // tools and must not inherit the main prompt, while its level-1+ summaries
-  // carry their JSON-schema/style instructions in `options.system`.
-  const forward = ((cfg.forwardSystemPrompt || hostToolMode) && (!isAux || hostToolMode)) || ctx.isReview || ctx.isTitle
-    || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
-    || (options.agyPreserveCompactionPrompt === true && typeof options.system === 'string' && options.system.trim() !== '')
-  const bindingForDelta = persistBinding ? binding : undefined
-  const delta = forward ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, bindingForDelta) : undefined
   const maxBytes = promptBudgetBytes(cfg)
+  const inlineSystemDelivery = overflowMode === 'inline' || overflowMode === 'chunked'
   if (delta && !isAux) {
     const prefixExpired = Boolean(bindingForDelta?.prefixFilesExpireAt && bindingForDelta.prefixFilesExpireAt <= Date.now())
     delta.nextPrefixFilesExpireAt = prefixExpired ? undefined : bindingForDelta?.prefixFilesExpireAt
     const refreshDelta = prefixExpired
       ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, undefined)
       : undefined
-    const slashBytes = leadingSlash ? utf8Bytes(leadingSlash.commandLine) + 2 : 0
     const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages) : undefined
     const delivered = await deliverSystemPrompt(
       delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta,
-      options.agyInlineContextOnly === true,
+      inlineSystemDelivery,
     )
     prompt = delivered.prompt
     delta.nextPrefixFilesExpireAt = delivered.expiresAt
@@ -233,7 +254,8 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   }
   const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
   return {
-    prompt, stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
+    prompt, ...(seedPrompts.length > 0 ? { seedPrompts } : {}),
+    stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
     ...(delta ? plannedWatermarks(delta) : {}),
     currentModel, compactionNotice, newlySentImageIds, stagedImages, messages, lastAssistantIdx,
   }
@@ -373,25 +395,54 @@ interface DigestInput {
   prompt: string
   stagedDirs: string[]
   deps: PromptPlanDeps
-  /** Inline-only delivery: never stage a `.md` archive file (`agyInlineContextOnly`). */
-  inlineOnly?: boolean
+  /** Overflow delivery strategy for oversized history digests. */
+  overflowMode: EffectiveOverflowMode
+  /** Bytes reserved on the final turn for system instructions, routing, and slash framing. */
+  systemReservedBytes: number
 }
 
 /**
  * Per-line caps for the history digest.
  *
- * Hybrid delivery has an archive file behind it, so a single oversized turn is
- * clipped to 40 KB (tool results to 800 B) and the rest of the thread still
- * travels. Inline-only delivery (`agyInlineContextOnly`, e.g. DSH Tavern rooms)
- * has no archive to fall back on: clipping there silently loses the turn, and
- * the 800-byte tool cap shreds host-tool envelopes (`story_context` /
- * `submit_story` results) whose payload IS the story text. So inline-only caps
- * every line at the inline room the digest actually has.
+ * Default hybrid delivery clips single lines at 40 KB (tool results at 800 B).
+ * Inline-only delivery caps lines at the inline room. Explicit `archive` and
+ * `chunked` modes preserve full turns up to `contextTransferFileMaxBytes` so
+ * oversized opening backstories are never silently truncated before archiving
+ * or chunked seeding.
  */
-function digestLineCaps(cfg: PluginConfig, inlineOnly: boolean): Pick<DigestBudget, 'maxLineBytes' | 'toolLineBytes'> {
-  if (!inlineOnly) return { maxLineBytes: 40_000 }
+function digestLineCaps(cfg: PluginConfig, overflowMode: EffectiveOverflowMode): Pick<DigestBudget, 'maxLineBytes' | 'toolLineBytes'> {
+  if (overflowMode === 'default') return { maxLineBytes: 40_000 }
+  if (overflowMode === 'archive' || overflowMode === 'chunked') {
+    const fullCap = Math.max(40_000, cfg.contextTransferFileMaxBytes)
+    return { maxLineBytes: fullCap, toolLineBytes: fullCap }
+  }
   const inlineCap = Math.max(40_000, Math.min(cfg.contextTransferMaxBytes, promptBudgetBytes(cfg)))
   return { maxLineBytes: inlineCap, toolLineBytes: inlineCap }
+}
+
+async function deliverHistoryDigest(
+  digest: string,
+  livePrompt: string,
+  input: Pick<DigestInput, 'cfg' | 'ctx' | 'stagedDirs' | 'deps' | 'overflowMode' | 'systemReservedBytes'>,
+): Promise<{ prompt: string; seedPrompts: string[] }> {
+  if (digest === '') return { prompt: livePrompt, seedPrompts: [] }
+  const { cfg, ctx, stagedDirs, deps, overflowMode, systemReservedBytes } = input
+  const liveWrapped = wrapLiveRequest(livePrompt)
+  if (overflowMode === 'chunked') {
+    const chunked = splitDigestForChunkedSeeding(
+      digest,
+      promptBudgetBytes(cfg),
+      utf8Bytes(liveWrapped) + systemReservedBytes,
+    )
+    const prompt = chunked.finalDigest !== '' ? liveWrapped + chunked.finalDigest : livePrompt
+    return { prompt, seedPrompts: chunked.seedPrompts }
+  }
+  const delivered = await deps.deliverContext(digest, ctx.sessionKey, stagedDirs, {
+    liveRequestBytes: utf8Bytes(liveWrapped) + systemReservedBytes,
+    ...(overflowMode === 'inline' ? { inlineOnly: true } : {}),
+    ...(overflowMode === 'archive' ? { archiveExt: 'txt' as const, strictReadNotice: true } : {}),
+  })
+  return { prompt: delivered !== '' ? liveWrapped + delivered : livePrompt, seedPrompts: [] }
 }
 
 /** Apply the ADR-7 history digest for the chat branch (first contact / foreign turns). */
@@ -399,16 +450,10 @@ async function applyContextDigest(input: DigestInput): Promise<{
   prompt: string
   stagedIds: string[]
   coveredHistory: boolean
+  seedPrompts: string[]
 }> {
-  const { mode, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps } = input
-  const inlineOnly = input.inlineOnly === true
+  const { mode, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps, overflowMode } = input
   if (mode === 'first') {
-    // First contact / account switch / model switch / compaction re-seed: the
-    // new agy conversation has seen NOTHING, so seed it with a history digest.
-    // A single user message is truncated at 192,000 bytes at the TAIL, so the
-    // live request goes FIRST (wrapLiveRequest) and the digest after it; beyond
-    // `contextTransferFileAboveBytes` we inline the newest turns and spill only
-    // the older overflow to a readable `.md` archive.
     const hist = !ctx.isAux && lastAssistantIdx >= 0
       ? await stageHistoricalAttachments({
           cfg,
@@ -421,27 +466,15 @@ async function applyContextDigest(input: DigestInput): Promise<{
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
     const digest = buildDigest(messages.slice(0, lastAssistantIdx + 1), 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
-      ...digestLineCaps(cfg, inlineOnly),
+      ...digestLineCaps(cfg, overflowMode),
       includeTaskLine: false,
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
-    const liveWrapped = wrapLiveRequest(prompt)
-    const delivered = await deps.deliverContext(digest, ctx.sessionKey, stagedDirs, {
-      liveRequestBytes: utf8Bytes(liveWrapped),
-      ...(inlineOnly ? { inlineOnly: true } : {}),
-    })
-    return {
-      prompt: delivered !== '' ? liveWrapped + delivered : prompt,
-      stagedIds: hist.stagedIds,
-      coveredHistory: true,
-    }
+    const res = await deliverHistoryDigest(digest, prompt, input)
+    return { prompt: res.prompt, stagedIds: hist.stagedIds, coveredHistory: true, seedPrompts: res.seedPrompts }
   }
 
-  if (binding === undefined) return { prompt, stagedIds: [], coveredHistory: false }
-  // Returning session: digest only the foreign turns since our watermark (the
-  // user may have talked to another model or another agy account in between).
-  // Uses the same inline-first / hybrid tail-inline + archive-file delivery
-  // channel as first contact so A→B→A catch-up is never clipped at 8,000 chars.
+  if (binding === undefined) return { prompt, stagedIds: [], coveredHistory: false, seedPrompts: [] }
   const from = Math.min(binding.lastMessageCount, messages.length)
   const end = Math.max(from, lastAssistantIdx + 1)
   const currentConvId = binding.conversationId
@@ -451,6 +484,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
   let out = prompt
   let stagedIds: string[] = []
   let coveredHistory = false
+  let seedPrompts: string[] = []
   if (span.some((m) => m.role === 'assistant')) {
     coveredHistory = true
     const hist = !ctx.isAux
@@ -466,24 +500,16 @@ async function applyContextDigest(input: DigestInput): Promise<{
     stagedIds = hist.stagedIds
     const foreignDigest = buildDigest(span, 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
-      ...digestLineCaps(cfg, inlineOnly),
+      ...digestLineCaps(cfg, overflowMode),
       includeTaskLine: false,
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
-    if (foreignDigest !== '') {
-      const liveWrapped = wrapLiveRequest(out)
-      const delivered = await deps.deliverContext(foreignDigest, ctx.sessionKey, stagedDirs, {
-        liveRequestBytes: utf8Bytes(liveWrapped),
-        ...(inlineOnly ? { inlineOnly: true } : {}),
-      })
-      if (delivered !== '') out = liveWrapped + delivered
-    }
+    const res = await deliverHistoryDigest(foreignDigest, out, input)
+    out = res.prompt
+    seedPrompts = res.seedPrompts
   }
   if (binding.interrupted === true) {
-    // The previous turn was cut mid-flight (Stop / steer / watchdog): agy's
-    // conversation still ends with an unanswered user turn, so without this
-    // boundary the model treats THAT as the live question.
     out = '[the previous turn was interrupted before it finished — do not continue or answer that unfinished work; respond only to the newest request below]\n\n' + out
   }
-  return { prompt: out, stagedIds, coveredHistory }
+  return { prompt: out, stagedIds, coveredHistory, seedPrompts }
 }
