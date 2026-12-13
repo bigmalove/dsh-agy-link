@@ -175,6 +175,14 @@ export interface PluginConfig {
   promptMaxBytes: number
   /** Byte cap for the file-backed digest (not bounded by agy's message cap). */
   contextTransferFileMaxBytes: number
+  /**
+   * How oversized history digests (> promptMaxBytes) are delivered on new/re-seeded conversations:
+   * - 'auto': follow caller hint (e.g. Tavern defaults to chunked) or legacy hybrid `.md` archive.
+   * - 'chunked': split older history into sequential seed turns in the same conversation (lossless, no tools).
+   * - 'archive': spill older history intact into a `.txt` archive file for `read_file`.
+   * - 'inline': keep only newest turns inline within one message.
+   */
+  overflowContextMode: 'auto' | 'chunked' | 'archive' | 'inline'
   modelsCacheTtlMs: number
   /** Allow compaction / session-title auxiliary calls to spawn agy. */
   allowAuxiliary: boolean

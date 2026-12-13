@@ -30,6 +30,7 @@ export interface StatusPayload {
 	credentialOrder?: readonly string[];
 	useG1Credits?: boolean;
 	autoCompactOverride?: string;
+	overflowContextMode?: 'auto' | 'chunked' | 'archive' | 'inline';
 	geminiBaseUrl?: string;
 	geminiApiKey?: { configured: boolean; masked: string; baseUrl: string };
 	geminiKeyPool?: GeminiKeyPoolView;

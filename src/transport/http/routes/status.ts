@@ -151,6 +151,7 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           credentialOrder: cfg.credentialOrder,
           useG1Credits: cfg.useG1Credits,
           autoCompactOverride: cfg.autoCompactOverride,
+          overflowContextMode: cfg.overflowContextMode,
           geminiBaseUrl: safeGeminiBaseUrl,
           geminiApiKey: {
             configured: geminiKeyPool.keys.length > 0 || hasGeminiApiKey(),

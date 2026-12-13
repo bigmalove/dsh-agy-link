@@ -49,6 +49,7 @@ export function defaultConfig(): PluginConfig {
     contextTransferFileAboveBytes: 150_000,
     promptMaxBytes: 150_000,
     contextTransferFileMaxBytes: 2_000_000,
+    overflowContextMode: 'auto',
     modelsCacheTtlMs: 300_000,
     allowAuxiliary: true,
     compactionMaxChars: 800_000,

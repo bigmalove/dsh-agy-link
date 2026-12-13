@@ -7,6 +7,7 @@ import { handleGeminiKeyConfig } from './gemini-key-route.ts'
 
 const PERMISSION_MODES = new Set(['skip', 'auto', 'plan', 'accept-edits'])
 const TRANSPORTS = new Set(['cli', 'acp'])
+const OVERFLOW_CONTEXT_MODES = new Set(['auto', 'chunked', 'archive', 'inline'])
 const WARMUP_WINDOWS = new Set(['weekly', '5h', 'both'])
 const TRANSLATE_DISPLAYS = new Set(['card', 'replace'])
 
@@ -114,6 +115,11 @@ export function validateConfigValue(key: string, value: unknown): string | null 
   if (key === 'mcpBridgeScope') return value === 'all' || value === 'host-only' ? null : 'mcpBridgeScope must be all or host-only'
   if (key === 'mcpConfigScope') return value === 'global' || value === 'workspace' || value === 'both' || value === 'acp' ? null : 'mcpConfigScope must be global, workspace, both, or acp'
   if (key === 'transport') return typeof value === 'string' && TRANSPORTS.has(value) ? null : 'transport must be cli or acp'
+  if (key === 'overflowContextMode') {
+    return typeof value === 'string' && OVERFLOW_CONTEXT_MODES.has(value)
+      ? null
+      : 'overflowContextMode must be auto, chunked, archive, or inline'
+  }
   if (key === 'translateDisplay') return typeof value === 'string' && TRANSLATE_DISPLAYS.has(value) ? null : 'translateDisplay must be card or replace'
   if (key === 'warmupWindows') return typeof value === 'string' && WARMUP_WINDOWS.has(value) ? null : 'warmupWindows must be weekly, 5h, or both'
   if (key === 'warmupDailyTime') {
@@ -168,7 +174,7 @@ function handleConfig(services: HostServices, req: unknown, res: unknown): void 
           'showHeaderBadge', 'showTranslateAction', 'showOrchestration', 'nativeSubagents', 'poolWideCatalog', 'selectedModels',
           'quotaPollIntervalMs', 'promptMaxBytes', 'builtInMediaPreviewOnly', 'scheduleReleaseSeconds', 'reapStrayAcp',
           'printTimeout', 'printTimeoutMs', 'agyIdleKillMs', 'agyReaper', 'cloudCodeUrl',
-          'autoCompactOverride', 'useG1Credits', 'authMode', 'poolFallbackOrder', 'poolSelectionPolicy', 'credentialOrder', 'geminiBaseUrl',
+          'autoCompactOverride', 'overflowContextMode', 'useG1Credits', 'authMode', 'poolFallbackOrder', 'poolSelectionPolicy', 'credentialOrder', 'geminiBaseUrl',
         ]
         if (!allowed.includes(key)) {
           sendJson(res as RawRes, 400, { error: 'key not settable' })

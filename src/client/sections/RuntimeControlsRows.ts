@@ -119,6 +119,29 @@ function renderTransportRow(props: RuntimeControlsProps): unknown {
 	});
 }
 
+function renderOverflowContextModeRow(props: RuntimeControlsProps): unknown {
+	const { t, status, loadingAction, setCfg } = props;
+	const cur = status.overflowContextMode || 'auto';
+	const modes: Array<{ id: 'auto' | 'chunked' | 'archive' | 'inline'; label: string }> = [
+		{ id: 'auto', label: t('config.overflowAuto') },
+		{ id: 'chunked', label: t('config.overflowChunked') },
+		{ id: 'archive', label: t('config.overflowArchive') },
+		{ id: 'inline', label: t('config.overflowInline') },
+	];
+	return h(Row, {
+		style: { gap: '10px', flexWrap: 'wrap' },
+		left: rowCaption(t('config.overflowContextMode'), t('config.overflowContextModeDesc')),
+		right: segGroup(
+			modes.map((m) => h(Button, {
+				key: m.id,
+				variant: cur === m.id ? 'segActive' : 'seg',
+				disabled: loadingAction === 'config:overflowContextMode',
+				onClick: () => void setCfg('overflowContextMode', m.id),
+			}, m.label)),
+		),
+	});
+}
+
 function AutoCompactOverrideRow(props: RuntimeControlsProps): unknown {
 	const { t, status, loadingAction, setCfg } = props;
 	const saved = (status.autoCompactOverride ?? '').trim();
@@ -275,6 +298,7 @@ export function RuntimeControlsSection(props: RuntimeControlsProps): unknown {
 			setCfg,
 		}),
 		renderTransportRow(props),
+		renderOverflowContextModeRow(props),
 		h(AutoCompactOverrideRow, { ...props }),
 		exclude?.imageTool ? null : renderImageToolRow(props),
 		exclude?.syncCustomizations ? null : renderSyncCustomizationsRow(props),

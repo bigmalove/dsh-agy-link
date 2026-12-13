@@ -9,6 +9,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { defaultConfig, type PluginConfig } from '../../src/common/types.ts'
+import { resolveConfig } from '../../src/common/config.ts'
+import { validateConfigValue } from '../../src/transport/http/routes/config.ts'
 import { SessionStore } from '../../src/host/sessions.ts'
 import type { CallContext } from '../../src/provider/call-context.ts'
 import { splitDigestForChunkedSeeding } from '../../src/provider/chunked-seed.ts'
@@ -265,4 +267,34 @@ test('runAcpSeedChunks feeds all chunks in order into the open ACP session', asy
     { sessionId: 'acp-sid-42', text: 'ACP-CHUNK-1' },
     { sessionId: 'acp-sid-42', text: 'ACP-CHUNK-2' },
   ])
+})
+
+test('Antigravity settings overflowContextMode validates, loads from overrides/env, and overrides caller hints', async () => {
+  assert.equal(validateConfigValue('overflowContextMode', 'auto'), null)
+  assert.equal(validateConfigValue('overflowContextMode', 'chunked'), null)
+  assert.equal(validateConfigValue('overflowContextMode', 'archive'), null)
+  assert.equal(validateConfigValue('overflowContextMode', 'inline'), null)
+  assert.ok(validateConfigValue('overflowContextMode', 'bogus') !== null)
+
+  await withHome(async (home) => {
+    const cfgFromEnv = resolveConfig({}, { ...process.env, DSH_HOME: home, DSH_AGY_OVERFLOW_CONTEXT_MODE: 'archive' })
+    assert.equal(cfgFromEnv.overflowContextMode, 'archive')
+
+    const messages = buildOversizedNovelHistory()
+    const store = new SessionStore(join(home, 'state', 'sessions.json'))
+    const cfg = { ...defaultConfig(), forwardSystemPrompt: true, overflowContextMode: 'archive' as const }
+    const deps: PromptPlanDeps = {
+      store,
+      getActiveRun: () => undefined,
+      recentlyCompactedSessions: new Map(),
+      deliverContext: (d, k, dirs, o) => deliverContext(d, k, dirs, cfg, o),
+    }
+    const ctx = makeCallCtx('sess-cfg-override', cfg)
+    const plan = await buildPromptPlan({
+      options: { messages, sessionId: 'sess-cfg-override', agyInlineContextOnly: true } as never,
+      cfg, ctx, policy: purposePolicy(ctx), account: { id: 'acc-a' } as never,
+      model: 'gemini-4-carbon', activeModel: 'gemini-4-carbon', deps,
+    })
+    assert.match(plan.prompt, /\.txt\n/, 'explicit Antigravity overflowContextMode=archive overrides caller inline hint')
+  })
 })

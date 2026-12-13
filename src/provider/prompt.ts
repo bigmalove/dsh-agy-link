@@ -93,7 +93,10 @@ function bridgeRouting(server: string, tools: NonNullable<AgyGenerateOptions['to
 type DigestMode = 'none' | 'first' | 'foreign'
 type EffectiveOverflowMode = 'default' | 'inline' | 'archive' | 'chunked'
 
-function resolveOverflowMode(options: AgyGenerateOptions): EffectiveOverflowMode {
+function resolveOverflowMode(options: AgyGenerateOptions, cfg: PluginConfig): EffectiveOverflowMode {
+  if (cfg.overflowContextMode === 'chunked' || cfg.overflowContextMode === 'archive' || cfg.overflowContextMode === 'inline') {
+    return cfg.overflowContextMode
+  }
   if (options.agyOverflowContextMode === 'chunked' || options.agyOverflowContextMode === 'archive' || options.agyOverflowContextMode === 'inline') {
     return options.agyOverflowContextMode
   }
@@ -180,7 +183,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   // conversation back over the session's binding (issue #275).
   if (resolvedBinding.foreignOneShot === true) persistBinding = false
   const stagedDirs: string[] = []
-  const overflowMode = resolveOverflowMode(options)
+  const overflowMode = resolveOverflowMode(options, cfg)
   const bindingForDelta = persistBinding ? binding : undefined
   const { routing, delta, reservedSystemBytes } = prepareRoutingAndSystem(input, bindingForDelta)
   const branch = buildBranchPrompt({

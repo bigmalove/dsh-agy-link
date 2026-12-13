@@ -83,6 +83,9 @@ export function macFileAuthOnly(
 function asString(v: unknown): string | undefined {
   return typeof v === 'string' ? v : undefined
 }
+function asOverflowMode(v: unknown): PluginConfig['overflowContextMode'] | undefined {
+  return v === 'auto' || v === 'chunked' || v === 'archive' || v === 'inline' ? v : undefined
+}
 
 /** `mcpConfigScope` is a closed enum: unknown values fall back to the default. */
 function asMcpConfigScope(v: unknown): PluginConfig['mcpConfigScope'] | undefined {
@@ -275,6 +278,7 @@ export function resolveConfig(
     scheduleReleaseSeconds: asNum(get('scheduleReleaseSeconds')) ?? base.scheduleReleaseSeconds,
     builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly,
     autoCompactOverride: asAutoCompactOverride(get('autoCompactOverride')) ?? base.autoCompactOverride,
+    overflowContextMode: asOverflowMode(get('overflowContextMode')) ?? base.overflowContextMode,
     useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits,
     authMode: asAuthMode(get('authMode')) ?? base.authMode,
     poolFallbackOrder: asPoolFallbackOrder(get('poolFallbackOrder')) ?? base.poolFallbackOrder,
@@ -573,6 +577,7 @@ export function resolveConfig(
   if (env.DSH_AGY_AUTO_COMPACT_OVERRIDE !== undefined) {
     cfg.autoCompactOverride = asAutoCompactOverride(env.DSH_AGY_AUTO_COMPACT_OVERRIDE) ?? cfg.autoCompactOverride
   }
+  if (env.DSH_AGY_OVERFLOW_CONTEXT_MODE !== undefined) cfg.overflowContextMode = asOverflowMode(env.DSH_AGY_OVERFLOW_CONTEXT_MODE) ?? cfg.overflowContextMode
   if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits
   if (env.DSH_AGY_AUTH_MODE !== undefined) cfg.authMode = asAuthMode(env.DSH_AGY_AUTH_MODE) ?? cfg.authMode
   if (env.DSH_AGY_POOL_FALLBACK_ORDER !== undefined) cfg.poolFallbackOrder = asPoolFallbackOrder(env.DSH_AGY_POOL_FALLBACK_ORDER) ?? cfg.poolFallbackOrder
