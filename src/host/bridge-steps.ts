@@ -1,5 +1,5 @@
 import type { BridgeLease } from '../common/protocol.ts'
-import { resolveHostHandoffTools } from '../common/host-tool-handoff.ts'
+import { resolveHostHandoffTools, resolveHostStepTools } from '../common/host-tool-handoff.ts'
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
@@ -40,6 +40,8 @@ export interface BridgeStep extends AssemblyStep {
   schemas: StepSchemas
   /** Tool names that must be handed back to DSH's agent loop instead of executed out-of-band. */
   handoffTools?: ReadonlySet<string>
+  /** Tool names exposed for normal bridge `/call` execution (includes `handoffTools` and `hostStepTools`). */
+  exposedTools?: ReadonlySet<string>
   /** Re-enter the host driver's initiator scope for this validated live step. */
   runInInitiator?: <T>(fn: () => T) => T
   /**
@@ -56,6 +58,7 @@ type HostStepOptions = Pick<GenerateOptions, 'tools' | 'signal'> & {
   purpose?: string
   toolChoice?: unknown
   hostHandoffTools?: readonly string[]
+  hostStepTools?: readonly string[]
   agyEnableAuxTools?: boolean
 }
 
@@ -153,6 +156,13 @@ function sameAdmittedTools(
   return sameNames(prev.admittedNames ?? [], next.admittedNames ?? [])
 }
 
+function resolveStepToolSets(options: HostStepOptions) {
+  const handoffTools = resolveHostHandoffTools(options)
+  const stepTools = resolveHostStepTools(options)
+  const exposedTools = new Set([...handoffTools, ...stepTools])
+  return { handoffTools, exposedTools }
+}
+
 function sameNames(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((name, idx) => name === b[idx])
 }
@@ -214,8 +224,8 @@ export class BridgeSteps {
   enterStandalone(options: HostStepOptions, onChange?: () => void) {
     const sessionId = String(options.sessionId ?? '')
     if (sessionId === '') return undefined
-    const handoffTools = resolveHostHandoffTools(options)
-    if (handoffTools.size === 0) return undefined
+    const { handoffTools, exposedTools } = resolveStepToolSets(options)
+    if (exposedTools.size === 0) return undefined
     const agent: AssemblyStep['agent'] = { session: { id: sessionId } }
     const turnSignal = options.signal ?? new AbortController().signal
     const stop = new AbortController()
@@ -228,7 +238,8 @@ export class BridgeSteps {
       // `view` keeps the dispatch's "step is disposed" heuristic honest.
       toolSet: { view: () => new Map<string, unknown>((options.tools ?? []).map((tool) => [tool.name, tool] as const)) },
       schemas: options.tools ?? [],
-      handoffTools,
+      ...(handoffTools.size > 0 ? { handoffTools } : {}),
+      exposedTools,
       standalone: true,
       stop,
     }
@@ -293,12 +304,13 @@ export class BridgeSteps {
     }
     const stop = new AbortController()
     const signal = AbortSignal.any([assembly.signal, stop.signal])
-    const handoffTools = resolveHostHandoffTools(options)
+    const { handoffTools, exposedTools } = resolveStepToolSets(options)
     const step: BridgeStep & { stop: AbortController } = {
       ...assembly,
       turnSignal: assembly.signal,
       schemas: options.tools ?? [],
       ...(handoffTools.size > 0 ? { handoffTools } : {}),
+      ...(exposedTools.size > 0 ? { exposedTools } : {}),
       signal,
       stop,
       ...(runInInitiator

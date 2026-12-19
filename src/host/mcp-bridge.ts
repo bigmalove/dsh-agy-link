@@ -195,7 +195,7 @@ async function respondWithTools(
     const stepSchemas = step ? resolveStepSchemas(step, svc) : []
     const baseSchemas = step
       ? (step.standalone === true
-          ? stepSchemas.filter((tool) => step?.handoffTools?.has(tool.name) === true)
+          ? stepSchemas.filter((tool) => step?.handoffTools?.has(tool.name) === true || step?.exposedTools?.has(tool.name) === true)
           : stepSchemas)
       : (noStep ? [] : hostToolSchemas(svc, sessionAgent))
     const definitions = step?.toolSet.view(step.agent)
@@ -332,7 +332,7 @@ export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
           sendJson(res, 400, { error: 'bad tool name' })
           return;
         }
-        if (step?.standalone === true && step.handoffTools?.has(dshName) !== true) return sendJson(res, 403, { error: 'tool unavailable for this session step' })
+        if (step?.standalone === true && step.handoffTools?.has(dshName) !== true && step.exposedTools?.has(dshName) !== true) return sendJson(res, 403, { error: 'tool unavailable for this session step' })
         const directAsk = dshName === ASK_USER_QUESTION_TOOL_NAME && canDirectAsk(opts) ? opts.userQuestions?.() : undefined
         const stepSchemas = step ? resolveStepSchemas(step, svc) : []
         if (noStep || (originalAgent && originalAgent !== step?.agent) || (step && directAsk === undefined && !stepSchemas.some(tool => tool.name === dshName))) {

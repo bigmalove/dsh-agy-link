@@ -18,6 +18,7 @@ export interface HostToolProtocolOptions {
   tools?: readonly HostToolDef[] | undefined
   toolChoice?: unknown
   hostHandoffTools?: readonly string[] | undefined
+  hostStepTools?: readonly string[] | undefined
   /** The caller opted an auxiliary call (DSHT `callModel({ tools, onToolCall })`) into host tools. */
   agyEnableAuxTools?: boolean
 }
@@ -78,6 +79,24 @@ export function resolveHostHandoffTools(options: HostToolProtocolOptions): Reado
 }
 
 /**
+ * Determine which host tool names must be exposed on the step-scoped MCP bridge
+ * for normal in-turn `/call` execution (without triggering host-handoff abort).
+ */
+export function resolveHostStepTools(options: HostToolProtocolOptions): ReadonlySet<string> {
+  const result = new Set<string>()
+  const tools = Array.isArray(options.tools) ? options.tools : []
+  const available = new Set(tools.map(t => t.name).filter(Boolean))
+  if (Array.isArray(options.hostStepTools)) {
+    for (const name of options.hostStepTools) {
+      if (typeof name === 'string' && name.trim() !== '' && (available.size === 0 || available.has(name.trim()))) {
+        result.add(name.trim())
+      }
+    }
+  }
+  return result
+}
+
+/**
  * True when a step requires step-scoped host tool bridging + system prompt
  * forwarding even if the user left global `mcpBridge` / `forwardSystemPrompt` off.
  *
@@ -93,7 +112,9 @@ export function needsHostToolProtocol(options: HostToolProtocolOptions, isAux = 
   const auxTools = isAux && options.agyEnableAuxTools === true
   if (isAux && !auxTools) return false
   if (!auxTools && options.purpose !== undefined && options.purpose !== 'chat') return false
-  return hasForcedToolChoice(options.toolChoice) || resolveHostHandoffTools(options).size > 0
+  return hasForcedToolChoice(options.toolChoice)
+    || resolveHostHandoffTools(options).size > 0
+    || resolveHostStepTools(options).size > 0
 }
 
 /**
@@ -126,7 +147,16 @@ export function buildForcedToolChoiceHint(
   const serverRef = bridgeServer ? ` on MCP server \`${bridgeServer}\`` : ''
   const list = mappedNames.map(n => `\`${n}\``).join(', ')
   if (mappedNames.length === 1) {
-    return `[DSH tool requirement] For this turn you MUST submit your final output by calling the tool ${list}${serverRef}. Do NOT reply with plain prose outside that tool call, and do NOT invoke unrelated workspace/file tools unless strictly needed first.\n\n`
+    const stepTools = resolveHostStepTools(options)
+    const helperNames = stepTools.size > 0
+      ? (bridgeServer
+          ? projectBridgeTools(tools.filter(t => stepTools.has(t.name) && !handoff.has(t.name)), bridgeAllows(cfg.mcpBridgeScope, cfg.mcpToolAllowlist), 64).map(e => e.name)
+          : tools.filter(t => stepTools.has(t.name) && !handoff.has(t.name)).map(t => t.name))
+      : []
+    const helperNote = helperNames.length > 0
+      ? ` You may call helper host tool(s) (${helperNames.map(n => `\`${n}\``).join(', ')})${serverRef} first when needed, then finish by calling ${list}.`
+      : ' Do NOT invoke unrelated workspace/file tools unless strictly needed first.'
+    return `[DSH tool requirement] For this turn you MUST submit your final output by calling the tool ${list}${serverRef}. Do NOT reply with plain prose outside that tool call.${helperNote}\n\n`
   }
   return `[DSH tool requirement] For this turn you MUST invoke one of the required host tools (${list})${serverRef} rather than replying with plain prose alone.\n\n`
 }

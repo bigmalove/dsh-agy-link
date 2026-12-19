@@ -10,6 +10,7 @@ import {
   hasForcedToolChoice,
   needsHostToolProtocol,
   resolveHostHandoffTools,
+  resolveHostStepTools,
 } from '../../src/common/host-tool-handoff.ts'
 import { defaultConfig } from '../../src/common/types.ts'
 import { BridgeSteps } from '../../src/host/bridge-steps.ts'
@@ -337,5 +338,100 @@ test('buildPromptPlan auto-forwards system prompt and appends toolChoice hint ev
     assert.match(plan.prompt, /`submit_story`/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hostStepTools exposes helper tools for normal /call without diluting submit_story or aborting', async () => {
+  const submitTool = { name: 'submit_story', description: 'submit', parameters: { type: 'object' } }
+  const attachTool = { name: 'tavern_read_attachment', description: 'read attachment', parameters: { type: 'object' } }
+
+  // 1. Classification & routing prompt
+  assert.deepEqual([...resolveHostHandoffTools({
+    tools: [submitTool, attachTool],
+    toolChoice: 'any',
+    hostHandoffTools: ['submit_story'],
+    hostStepTools: ['tavern_read_attachment'],
+  })], ['submit_story'])
+  assert.deepEqual([...resolveHostStepTools({
+    tools: [submitTool, attachTool],
+    hostStepTools: ['tavern_read_attachment', 'missing_tool'],
+  })], ['tavern_read_attachment'])
+  assert.equal(needsHostToolProtocol({
+    tools: [attachTool],
+    hostStepTools: ['tavern_read_attachment'],
+  }), true)
+
+  const hint = buildForcedToolChoiceHint(
+    {
+      tools: [submitTool, attachTool],
+      toolChoice: 'any',
+      hostHandoffTools: ['submit_story'],
+      hostStepTools: ['tavern_read_attachment'],
+    },
+    'dsh_bridge_7777',
+    defaultConfig(),
+  )
+  assert.match(hint, /MUST submit your final output by calling the tool `submit_story`/)
+  assert.match(hint, /helper host tool\(s\) \(`tavern_read_attachment`\)/)
+
+  // 2. Standalone bridge step exposes hostStepTools on /tools and executes /call normally without handoff/abort
+  const steps = new BridgeSteps()
+  const lease = steps.enterStandalone({
+    sessionId: 'sess-step',
+    tools: [submitTool, attachTool],
+    hostHandoffTools: ['submit_story'],
+    hostStepTools: ['tavern_read_attachment'],
+  })
+  assert.ok(lease)
+  const route = lease.bind('k1')
+  let handoffCount = 0
+  let executeCount = 0
+  const bridge = await startMcpBridge({
+    bridgeScript: '/tmp/bridge.mjs',
+    tools: () => ({
+      schemas: () => [submitTool, attachTool],
+      execute: async (call) => {
+        executeCount += 1
+        return { results: [{ callId: call.callId, result: { text: `ok:${call.name ?? ''}` } }] }
+      },
+    }),
+    allowlist: () => '',
+    resolveStep: (tok) => steps.resolve(tok),
+    onHostHandoff: () => {
+      handoffCount += 1
+      return true
+    },
+  })
+  try {
+    const toolsRes = await fetch(`${bridge.url}/tools`, {
+      headers: {
+        Authorization: `Bearer ${bridge.token}`,
+        'X-DSH-Route': route,
+        'X-DSH-Session': 'sess-step',
+      },
+    })
+    assert.equal(toolsRes.status, 200)
+    const toolsJson = await toolsRes.json() as { tools: Array<{ name: string }> }
+    assert.deepEqual(toolsJson.tools.map(t => t.name).sort(), ['submit_story', 'tavern_read_attachment'])
+
+    const callRes = await fetch(`${bridge.url}/call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridge.token}`,
+        'X-DSH-Route': route,
+        'X-DSH-Session': 'sess-step',
+      },
+      body: JSON.stringify({ dshName: 'tavern_read_attachment', arguments: { action: 'list' } }),
+    })
+    assert.equal(callRes.status, 200)
+    const callJson = await callRes.json() as { ok: boolean; text: string }
+    assert.equal(callJson.ok, true)
+    assert.equal(callJson.text, 'ok:tavern_read_attachment')
+    assert.equal(executeCount, 1)
+    assert.equal(handoffCount, 0)
+  } finally {
+    lease.close()
+    await bridge.close()
   }
 })

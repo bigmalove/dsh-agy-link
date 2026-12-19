@@ -73,6 +73,8 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
   toolChoice?: unknown
   /** Host tool names that must be handed back to the DSH agent loop instead of executed out-of-band. */
   hostHandoffTools?: readonly string[]
+  /** Host tool names exposed on the step-scoped MCP bridge for normal execution without aborting the agy turn. */
+  hostStepTools?: readonly string[]
   /**
    * Conversation branch/generation label (DSH Tavern story branches). The
    * binding is stored under `<sessionId>#lin:<label>` while `options.sessionId`
