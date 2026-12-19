@@ -164,6 +164,8 @@ export const BASE_CONFIG: Record<string, unknown> = {
   permissionMode: 'default',
   sandbox: false,
   agent: '',
+  stripAgySystemPrompt: true,
+  stripBuiltinTools: false,
   agySettings: '',
   autoCompactOverride: '',
   useG1Credits: false,

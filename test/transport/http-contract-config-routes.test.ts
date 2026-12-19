@@ -217,6 +217,32 @@ test('issue #196: mcpBridge is settable through the config route (boolean only) 
   assert.ok('mcpBridge' in (status.json() as Record<string, unknown>), 'status must expose mcpBridge so the panel can render its switch')
 })
 
+test('stripAgySystemPrompt and stripBuiltinTools are settable (boolean) and reported by status', async () => {
+  const writes: Array<[string, unknown]> = []
+  const s = setup({ setOverride: (k: string, v: unknown) => { writes.push([k, v]) } })
+  const route = s.route('/plugins/agy-link/config')
+
+  const okPrompt = await invoke(route, fakeReq('POST', '/', { key: 'stripAgySystemPrompt', value: false }))
+  assert.equal(okPrompt.status(), 200)
+  const okTools = await invoke(route, fakeReq('POST', '/', { key: 'stripBuiltinTools', value: true }))
+  assert.equal(okTools.status(), 200)
+  assert.deepEqual(writes, [['stripAgySystemPrompt', false], ['stripBuiltinTools', true]])
+
+  const badPrompt = await invoke(route, fakeReq('POST', '/', { key: 'stripAgySystemPrompt', value: 'no' }))
+  assert.equal(badPrompt.status(), 400)
+  assert.deepEqual(badPrompt.json(), { error: 'stripAgySystemPrompt must be a boolean' })
+
+  const badTools = await invoke(route, fakeReq('POST', '/', { key: 'stripBuiltinTools', value: 'yes' }))
+  assert.equal(badTools.status(), 400)
+  assert.deepEqual(badTools.json(), { error: 'stripBuiltinTools must be a boolean' })
+
+  const status = await s.call('/plugins/agy-link/status', fakeReq('GET', '/plugins/agy-link/status'))
+  assert.equal(status.status(), 200)
+  const json = status.json() as Record<string, unknown>
+  assert.ok('stripAgySystemPrompt' in json)
+  assert.ok('stripBuiltinTools' in json)
+})
+
 test('issue #201: btwEnabled is settable (boolean) and reported by status', async () => {
   const writes: Array<[string, unknown]> = []
   const s = setup({ setOverride: (k: string, v: unknown) => { writes.push([k, v]) } })
