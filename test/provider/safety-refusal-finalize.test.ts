@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { finalizeAttempt, isSafetyRefusalFailure } from '../../src/provider/finalize.ts'
 import { acpPromptResultToAgyEvent } from '../../src/features/acp/protocol.ts'
+import { extractAgyFailureBanner, isAgyFailureBanner } from '../../src/common/types/diagnostics.ts'
 import { RunRecording } from '../../src/host/recording.ts'
 import { Err } from '../../src/common/types.ts'
 import type { SessionBinding, SessionStore } from '../../src/host/sessions.ts'
@@ -179,4 +180,13 @@ test('finalizeAttempt drops binding and advances pool on PROHIBITED_CONTENT safe
   await finalizeAttempt(normalInput)
   assert.equal(store2.get('sess-3:acc-1')?.conversationId, 'conv-3')
   assert.equal(pool2.advanced.length, 0)
+})
+
+test('isAgyFailureBanner and extractAgyFailureBanner match agy two-line content safety executor banner', () => {
+  const banner = [
+    "⚠ agent executor error: generating and executing: A response attempt was blocked by content safety filters: The prompt could not be submitted. The prompt contains sensitive words that violate Google's [Generative AI Prohibited Use policy](https://policies.google.com/terms/generative-ai/use-policy). Try rephrasing the prompt. If you think this was an error, [send feedback](https://aistudio.google.com/docs/troubleshooting).",
+    'Output retries exhausted after 4 attempts',
+  ].join('\n')
+  assert.equal(isAgyFailureBanner(banner), true)
+  assert.equal(extractAgyFailureBanner('\n' + banner + '\n'), banner)
 })

@@ -240,7 +240,7 @@ function writeSuccessBinding(input: FinalizeInput): void {
 // ---- failure path ---------------------------------------------------------
 
 const SAFETY_REFUSAL_RE =
-  /\b(?:PROHIBITED_CONTENT|FINISH_REASON_SAFETY|IMAGE_SAFETY|CONTENT_FILTER|BLOCKED_REASON_SAFETY|HARM_CATEGORY_[A-Z_]+)\b|ACP prompt refused|blocked\s+(?:by|due\s+to)\s+(?:content\s+)?safety|safety\s+(?:filter|policy|settings|block|refusal)|content\s+(?:safety|moderation)\s+(?:filter|policy|block|refusal)/i
+  /\b(?:PROHIBITED_CONTENT|FINISH_REASON_SAFETY|IMAGE_SAFETY|CONTENT_FILTER|BLOCKED_REASON_SAFETY|HARM_CATEGORY_[A-Z_]+)\b|ACP prompt refused|Prohibited Use policy|blocked\s+(?:by|due\s+to)\s+(?:content\s+)?safety|safety\s+(?:filter|policy|settings|block|refusal)|content\s+(?:safety|moderation)\s+(?:filter|policy|block|refusal)/i
 
 /**
  * True when the attempt ended in an upstream content-safety refusal rather than

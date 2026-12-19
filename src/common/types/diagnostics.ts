@@ -322,10 +322,10 @@ const AGY_TRANSIENT_INFRA_BANNER = /(failed to fetch user info|proxyconnect)/i
 const AGY_TRANSIENT_BANNER =
   /^⚠\uFE0F?\s*(?:(?:UNAUTHENTICATED\s*\(code 401\)|INTERNAL\s*\(code 500\)|UNAVAILABLE\s*\(code 503\)|DEADLINE_EXCEEDED\s*\(code 504\)|NOT_FOUND\s*\(code 404\))|There was a network issue connecting to the server|Our servers are experiencing high traffic|Model produced invalid output|agent executor error:\s*expected (?:pending )?tool step at index \d+)/i
 const AGY_POLICY_BANNER =
-  /^⚠\uFE0F?\s*(?:You do not have a valid license of this product)/i
+  /^⚠\uFE0F?\s*(?:You do not have a valid license of this product|agent executor error:\s*generating and executing:.*(?:blocked by content safety|content safety filters|Prohibited Use policy|PROHIBITED_CONTENT|FINISH_REASON_SAFETY)|A response attempt was blocked by content safety filters)/i
 
 const AGY_BANNER_CONTINUATION_RE =
-  /(?:try again|unavailable|timeout|timed out|proxyconnect|invalid|error|credentials|administrator|license|code \d+|#\d+)/i
+  /(?:try again|unavailable|timeout|timed out|proxyconnect|invalid|error|credentials|administrator|license|code \d+|#\d+|retries exhausted)/i
 
 function isAgyBannerTwoLineContinuation(firstLine: string, secondLine: string): boolean {
   return !/[.!?。]$/.test(firstLine.trim()) || AGY_BANNER_CONTINUATION_RE.test(secondLine)
