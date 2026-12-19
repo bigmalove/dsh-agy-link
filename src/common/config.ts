@@ -208,7 +208,7 @@ export function resolveConfig(
       : base.fallbackModels,
     hiddenModels: asStringArray(get('hiddenModels')) ?? base.hiddenModels,
     selectedModels: asStringArray(get('selectedModels')) ?? base.selectedModels,
-    askTool: asBool(get('askTool')) ?? base.askTool,
+    askTool: asBool(get('askTool')) ?? base.askTool, askDefaultEffort: asString(get('askDefaultEffort')) ?? base.askDefaultEffort,
     mediaDir: asString(get('mediaDir')) ?? base.mediaDir,
     mediaTtlMs: asNum(get('mediaTtlMs')) ?? base.mediaTtlMs,
     mediaMaxBytes: asNum(get('mediaMaxBytes')) ?? base.mediaMaxBytes,
@@ -219,7 +219,7 @@ export function resolveConfig(
       .find(value => value === 'all' || value === 'host-only') ?? base.mcpBridgeScope,
     mcpConfigScope: asMcpConfigScope(get('mcpConfigScope')) ?? base.mcpConfigScope,
     mcpConfigPath: asString(get('mcpConfigPath')) ?? base.mcpConfigPath,
-    mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist,
+    mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist, mcpEagerTools: asString(get('mcpEagerTools')) ?? base.mcpEagerTools, bootProbeEnabled: asBool(get('bootProbeEnabled')) ?? base.bootProbeEnabled,
     askQuestionBridge: asBool(get('askQuestionBridge')) ?? base.askQuestionBridge,
     hooksConfigPath: asString(get('hooksConfigPath')) ?? base.hooksConfigPath,
     mcpUseHostToolPolicy: asBool(get('mcpUseHostToolPolicy')) ?? base.mcpUseHostToolPolicy,
@@ -276,10 +276,9 @@ export function resolveConfig(
     backgroundWakeupTtlMinutes: asNum(get('backgroundWakeupTtlMinutes')) ?? base.backgroundWakeupTtlMinutes,
     backgroundWakeupMaxPerSession: asNum(get('backgroundWakeupMaxPerSession')) ?? base.backgroundWakeupMaxPerSession,
     scheduleReleaseSeconds: asNum(get('scheduleReleaseSeconds')) ?? base.scheduleReleaseSeconds,
-    builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly,
-    autoCompactOverride: asAutoCompactOverride(get('autoCompactOverride')) ?? base.autoCompactOverride,
-    overflowContextMode: asOverflowMode(get('overflowContextMode')) ?? base.overflowContextMode,
-    useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits,
+    builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly, enhanceMediaLinks: asBool(get('enhanceMediaLinks')) ?? base.enhanceMediaLinks,
+    autoCompactOverride: asAutoCompactOverride(get('autoCompactOverride')) ?? base.autoCompactOverride, overflowContextMode: asOverflowMode(get('overflowContextMode')) ?? base.overflowContextMode,
+    useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits, lowQuotaCooldown: asBool(get('lowQuotaCooldown')) ?? base.lowQuotaCooldown,
     authMode: asAuthMode(get('authMode')) ?? base.authMode,
     poolFallbackOrder: asPoolFallbackOrder(get('poolFallbackOrder')) ?? base.poolFallbackOrder,
     poolSelectionPolicy: asPoolSelectionPolicy(get('poolSelectionPolicy')) ?? base.poolSelectionPolicy,
@@ -287,8 +286,7 @@ export function resolveConfig(
     geminiBaseUrl: asString(get('geminiBaseUrl')) ?? base.geminiBaseUrl,
   }
   // Env wins last (spec ADR-13).
-  if (env.DSH_AGY_ENABLED !== undefined) cfg.enabled = asBool(env.DSH_AGY_ENABLED) ?? cfg.enabled
-  if (env.DSH_AGY_BIN) cfg.agyBin = env.DSH_AGY_BIN
+  if (env.DSH_AGY_ENABLED !== undefined) cfg.enabled = asBool(env.DSH_AGY_ENABLED) ?? cfg.enabled; if (env.DSH_AGY_BIN) cfg.agyBin = env.DSH_AGY_BIN
   if (env.DSH_AGY_MODE) {
     const m = asMode(env.DSH_AGY_MODE)
     if (m) cfg.permissionMode = m
@@ -408,8 +406,8 @@ export function resolveConfig(
     const sd = asBool(env.DSH_AGY_MCP_SCHEMA_DOCTOR)
     if (sd !== undefined) cfg.mcpSchemaDoctor = sd
   }
-  if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST
-  if (env.DSH_AGY_ASK_QUESTION_BRIDGE !== undefined) {
+  if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST; if (env.DSH_AGY_MCP_EAGER_TOOLS !== undefined) cfg.mcpEagerTools = env.DSH_AGY_MCP_EAGER_TOOLS; if (env.DSH_AGY_BOOT_PROBE_ENABLED !== undefined) cfg.bootProbeEnabled = asBool(env.DSH_AGY_BOOT_PROBE_ENABLED) ?? cfg.bootProbeEnabled
+  if (env.DSH_AGY_ASK_DEFAULT_EFFORT !== undefined) cfg.askDefaultEffort = env.DSH_AGY_ASK_DEFAULT_EFFORT; if (env.DSH_AGY_ASK_QUESTION_BRIDGE !== undefined) {
     const ab = asBool(env.DSH_AGY_ASK_QUESTION_BRIDGE)
     if (ab !== undefined) cfg.askQuestionBridge = ab
   }
@@ -561,6 +559,7 @@ export function resolveConfig(
     const bm = asBool(env.DSH_AGY_BUILTIN_MEDIA_ONLY)
     if (bm !== undefined) cfg.builtInMediaPreviewOnly = bm
   }
+  if (env.DSH_AGY_ENHANCE_MEDIA_LINKS !== undefined) cfg.enhanceMediaLinks = asBool(env.DSH_AGY_ENHANCE_MEDIA_LINKS) ?? cfg.enhanceMediaLinks
   if (env.DSH_AGY_MAC_FILE_AUTH_ONLY !== undefined) {
     const mfa = asBool(env.DSH_AGY_MAC_FILE_AUTH_ONLY)
     if (mfa !== undefined) cfg.macFileAuthOnly = mfa
@@ -574,11 +573,9 @@ export function resolveConfig(
   const release = asNum(env.DSH_AGY_SCHEDULE_RELEASE_SECONDS)
   if (release !== undefined && release >= 0) cfg.scheduleReleaseSeconds = Math.floor(release)
   cfg.scheduleReleaseSeconds = Math.min(600, Math.max(0, Math.floor(cfg.scheduleReleaseSeconds)))
-  if (env.DSH_AGY_AUTO_COMPACT_OVERRIDE !== undefined) {
-    cfg.autoCompactOverride = asAutoCompactOverride(env.DSH_AGY_AUTO_COMPACT_OVERRIDE) ?? cfg.autoCompactOverride
-  }
+  if (env.DSH_AGY_AUTO_COMPACT_OVERRIDE !== undefined) cfg.autoCompactOverride = asAutoCompactOverride(env.DSH_AGY_AUTO_COMPACT_OVERRIDE) ?? cfg.autoCompactOverride
   if (env.DSH_AGY_OVERFLOW_CONTEXT_MODE !== undefined) cfg.overflowContextMode = asOverflowMode(env.DSH_AGY_OVERFLOW_CONTEXT_MODE) ?? cfg.overflowContextMode
-  if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits
+  if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits; if (env.DSH_AGY_LOW_QUOTA_COOLDOWN !== undefined) cfg.lowQuotaCooldown = asBool(env.DSH_AGY_LOW_QUOTA_COOLDOWN) ?? cfg.lowQuotaCooldown
   if (env.DSH_AGY_AUTH_MODE !== undefined) cfg.authMode = asAuthMode(env.DSH_AGY_AUTH_MODE) ?? cfg.authMode
   if (env.DSH_AGY_POOL_FALLBACK_ORDER !== undefined) cfg.poolFallbackOrder = asPoolFallbackOrder(env.DSH_AGY_POOL_FALLBACK_ORDER) ?? cfg.poolFallbackOrder
   if (env.DSH_AGY_POOL_SELECTION_POLICY !== undefined) cfg.poolSelectionPolicy = asPoolSelectionPolicy(env.DSH_AGY_POOL_SELECTION_POLICY) ?? cfg.poolSelectionPolicy

@@ -26,7 +26,9 @@ import {
 import { accountCanServeModel } from './model-support.ts'
 import { defaultPoolDir } from '../domain/accounts/paths.ts'
 import { PoolAdmin } from '../domain/accounts/admin.ts'
-import { earliestAvailableCountdown, earliestResetCountdown, sweepOldAgyLogs } from '../domain/accounts/countdown.ts'
+import { prunePoolStarterResidue, pruneStarterArgonResidue } from '../domain/accounts/pool-extra-ops.ts'
+import { earliestAvailableCountdown, earliestResetCountdown, sweepOldAgyLogs, sweepOldAgyLogsAsync } from '../domain/accounts/countdown.ts'
+import type { SweepRun } from '../common/dir-sweep.ts'
 import { PoolStore } from '../domain/accounts/store.ts'
 import { reconcileCooldownsFromQuota } from '../domain/accounts/cooldown-reconcile.ts'
 import { freshlyExhaustedFamilies } from '../domain/accounts/quota-exhaustion.ts'
@@ -78,19 +80,19 @@ export class AccountPoolManager {
   }
   /** True when load() had to fall back to pool.json.last-good (observable for diagnostics). */
   recoveredFromLastGood = false
-  /** Callback fired whenever the active/primary account changes. */
   onAccountSwitch?: (accountId: string, family?: ModelFamily) => void
-  /** Callback fired whenever an account is deleted from the pool. */
   onAccountRemoved?: (accountId: string) => void
-  /** Callback fired after an account's quota snapshot is persisted. */
   onQuotaUpdated?: (account: ManagedAccount) => void
-  /** Callback fired whenever durable pool state changes (wakes waiting dispatches). */
+  onPlanTierChanged?: (account: ManagedAccount, prevTier: AccountPlanTier | undefined, nextTier: AccountPlanTier | undefined) => void
   onChange?: () => void
+  private batchDepth = 0
+  private batchDirty = false
   private policyGetter: () => PoolSelectionPolicy = () => 'expiry_first'
+  private lowQuotaCooldownGetter: () => boolean = () => true
 
-  setPolicyGetter(getter: () => PoolSelectionPolicy): void {
-    this.policyGetter = getter
-  }
+  setPolicyGetter(getter: () => PoolSelectionPolicy): void { this.policyGetter = getter }
+  setLowQuotaCooldownGetter(getter: () => boolean): void { this.lowQuotaCooldownGetter = getter }
+  isLowQuotaCooldownEnabled(): boolean { return this.lowQuotaCooldownGetter() }
 
   setCatalog(catalog: {
     get(accountId?: string): { models?: readonly { id: string }[]; source?: string }
@@ -147,16 +149,23 @@ export class AccountPoolManager {
     learned.set(baseModelSlug(model), Date.now())
   }
 
-  /**
-   * Directory holding `pool.json` and the durable primary credential. Exposed
-   * so credential handling is anchored on the pool actually in use instead of
-   * a hidden process-global path (which made tests write to the real pool).
-   */
-  get dir(): string {
-    return this.baseDir
+  /** Directory holding `pool.json` and the durable primary credential. */
+  get dir(): string { return this.baseDir }
+
+  /** Coalesce multiple pool mutations into a single atomic `pool.json` write. */
+  batch<T>(fn: () => T): T {
+    this.batchDepth++
+    try { return fn() } finally {
+      this.batchDepth--
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false
+        this.persist()
+      }
+    }
   }
 
   private persist(): void {
+    if (this.batchDepth > 0) { this.batchDirty = true; return }
     this.data = this.store.persist(this.data)
     this.onChange?.()
   }
@@ -199,6 +208,10 @@ export class AccountPoolManager {
   cleanupStagingSlot(dir: string): void { this.admin.cleanupStagingSlot(dir) }
   sweepStaleStaging(): number { return this.admin.sweepStaleStaging() }
   sweepOldLogs(maxDays = 7): number { return sweepOldAgyLogs(this.data.accounts, homedir(), maxDays, Date.now(), [join(stateDir(), 'logs')]) }
+  sweepStaleStagingAsync(run: SweepRun): Promise<number> { return this.admin.sweepStaleStagingAsync(run) }
+  sweepOldLogsAsync(maxDays: number, run: SweepRun): Promise<number> {
+    return sweepOldAgyLogsAsync(this.data.accounts, homedir(), maxDays, Date.now(), [join(stateDir(), 'logs')], run)
+  }
   createAccountSlot(alias?: string): ManagedAccount { return this.admin.createAccountSlot(alias) }
 
   deleteAccount(id: string): boolean {
@@ -217,7 +230,21 @@ export class AccountPoolManager {
   ensurePrimaryAccount(proxyUrl?: string, alias?: string): ManagedAccount { return this.admin.ensurePrimaryAccount(proxyUrl || detectSystemProxy(), alias) }
   setAccountProxy(id: string, proxyUrl?: string): boolean { return this.admin.setAccountProxy(id, proxyUrl) }
   setAccountAlias(id: string, alias: string): boolean { return this.admin.setAccountAlias(id, alias) }
-  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source?: AccountPlanTierSource, opts?: { allowDowngrade?: boolean }): boolean { return this.admin.setAccountPlanTier(id, tier, source, opts) }
+  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source?: AccountPlanTierSource, opts?: { allowDowngrade?: boolean }): boolean {
+    const prevTier = this.getAccount(id)?.planTier
+    const ok = this.admin.setAccountPlanTier(id, tier, source, opts)
+    if (ok) {
+      const acc = this.getAccount(id)
+      if (acc && acc.planTier !== prevTier) this.onPlanTierChanged?.(acc, prevTier, acc.planTier)
+    }
+    return ok
+  }
+  /** Purge stale Argon residue on Free/Plus accounts or orphaned `activeAccountIds.argon` pointers. */
+  pruneStarterResidue(): boolean {
+    const changed = prunePoolStarterResidue(this.data, (a) => this.accountHasArgon(a))
+    if (changed) this.persist()
+    return changed
+  }
   setPlanTierOverride(id: string, tier: AccountPlanTier | undefined): boolean { return this.admin.setPlanTierOverride(id, tier) }
   setAccountUseG1Credits(id: string, enabled: boolean | undefined): boolean { return this.admin.setAccountUseG1Credits(id, enabled) }
   setAccountAiCredits(id: string, balance: number): boolean { return this.admin.setAccountAiCredits(id, balance) }
@@ -234,20 +261,10 @@ export class AccountPoolManager {
     return ok
   }
 
-  /**
-   * Record the account a run actually spawned with. The console derives its
-   * single "in use" badge from this; exactly one account runs agy at a time.
-   */
-  markAccountActive(id: string, family: ModelFamily = 'google'): void {
-    this.admin.markAccountActive(id, family)
-  }
+  /** Mark the active account a run actually spawned with. */
+  markAccountActive(id: string, family: ModelFamily = 'google'): void { this.admin.markAccountActive(id, family) }
 
-  /**
-   * Manually pin the active slot for one family (console "设为当前使用").
-   * The pin survives until the scheduler legitimately rotates away (quota
-   * exhaustion / cooldown / auth flag) — getActiveAccountId still enforces
-   * eligibility, so pinning an ineligible slot simply does not stick.
-   */
+  /** Manually pin the active slot for one family (console "设为当前使用"). */
   setActiveAccount(id: string, family: ModelFamily = 'google'): boolean {
     const prev = this.getActiveAccountId(family)
     const ok = this.admin.setActiveAccount(id, family)
@@ -257,37 +274,13 @@ export class AccountPoolManager {
     return ok
   }
 
-  markAuthRequired(id: string, reason?: string): void {
-    this.admin.markAuthRequired(id, reason)
-  }
-
-  /**
-   * Confirmation-gated quarantine for auth-classified failures that carry NO
-   * authoritative evidence (no invalid_grant / revoked / unauthorized_client).
-   * Returns true when the account is now hard-quarantined.
-   */
-  noteAuthFailure(id: string, reason?: string): boolean {
-    return this.admin.noteAuthFailure(id, reason)
-  }
-
-  /**
-   * External re-login detected (agy logout + new login): identity-bound state
-   * from the PREVIOUS account must not leak onto the new one.
-   */
-  resetAccountIdentity(id: string, newEmail: string, resetAlias = false): void {
-    this.admin.resetAccountIdentity(id, newEmail, resetAlias)
-  }
-
-  clearAuthRequired(id: string, force = false): void {
-    this.admin.clearAuthRequired(id, force)
-  }
+  markAuthRequired(id: string, reason?: string): void { this.admin.markAuthRequired(id, reason) }
+  noteAuthFailure(id: string, reason?: string): boolean { return this.admin.noteAuthFailure(id, reason) }
+  resetAccountIdentity(id: string, newEmail: string, resetAlias = false): void { this.admin.resetAccountIdentity(id, newEmail, resetAlias) }
+  clearAuthRequired(id: string, force = false): void { this.admin.clearAuthRequired(id, force) }
   noteAuthReverifyAttempt(id: string): void { this.admin.noteAuthReverifyAttempt(id) }
   healAuthFlagsFromQuota(): string[] { return this.admin.healAuthFlagsFromQuota() }
-
-  /** Drop an email label that is provably wrong (e.g. a foreign token overwrote it). */
-  clearAccountEmail(id: string): void {
-    this.admin.clearAccountEmail(id)
-  }
+  clearAccountEmail(id: string): void { this.admin.clearAccountEmail(id) }
 
   setPrimaryAccount(id: string): boolean {
     if (macFileAuthOnly() && this.getAccount(id)?.systemHome) return false
@@ -329,12 +322,12 @@ export class AccountPoolManager {
     now = Date.now(),
     model?: string,
   ): AccountIneligibilityReason | null {
-    return explainIneligibility(acc, family, now, this, model)
+    return explainIneligibility(acc, family, now, this, model, this.lowQuotaCooldownGetter())
   }
 
   /** Check whether an account is eligible to serve requests for the given family. */
   isAccountEligible(acc: ManagedAccount, family: ModelFamily, now = Date.now()): boolean {
-    return isAccountEligible(acc, family, now, this)
+    return isAccountEligible(acc, family, now, this, undefined, this.lowQuotaCooldownGetter())
   }
 
   /** Check whether an account is eligible to serve requests for the given family and model. */
@@ -380,18 +373,19 @@ export class AccountPoolManager {
     acc.quotas = { ...acc.quotas, ...quotas }
     if (email) acc.email = email
 
-    // Heal a stored tier contradicted by fresh evidence while preserving ACP-verified tier source.
+    const prevTier = acc.planTier
     const healed = resolveAccountPlanTier(acc)
     if (healed !== undefined && acc.planTier !== healed) {
       acc.planTier = healed
       if (acc.planTierSource !== 'acp') delete acc.planTierSource
     }
+    pruneStarterArgonResidue(acc, this.data)
 
     // Reconcile superseded cooldowns and proactively advance exhausted families
     // (a snapshot the user already overrode never rotates the pool).
     const now = Date.now()
     reconcileCooldownsFromQuota(acc, prevQuotas, quotas, now)
-    for (const famKey of freshlyExhaustedFamilies(acc, quotas, now)) {
+    for (const famKey of freshlyExhaustedFamilies(acc, quotas, now, this.lowQuotaCooldownGetter())) {
       const famPinned = this.data.activeAccountIds?.[famKey]
       const usesGoogleFallback = famKey === 'google' || (famKey === 'argon' && argonSharesGoogleGroup(acc))
       if (famPinned === id || (famPinned === undefined && usesGoogleFallback && this.data.lastActiveAccountId === id)) {
@@ -405,16 +399,12 @@ export class AccountPoolManager {
     }
 
     this.persist()
-    this.onQuotaUpdated?.(this.getAccount(id) ?? acc)
+    const updated = this.getAccount(id) ?? acc
+    if (updated.planTier !== prevTier) this.onPlanTierChanged?.(updated, prevTier, updated.planTier)
+    this.onQuotaUpdated?.(updated)
   }
 
-  /**
-   * Record that the last refresh produced no authoritative snapshot.
-   *
-   * Kept on the account (not just in a log line) because the console has to be
-   * able to say WHY a row is frozen: a failed summary keeps the previous
-   * complete value by design, so the numbers alone can never show staleness.
-   */
+  /** Record that the last refresh produced no authoritative snapshot. */
   noteQuotaUnavailable(id: string, state: QuotaUnavailableState): void {
     const acc = this.getAccount(id)
     if (!acc) return
@@ -430,13 +420,7 @@ export class AccountPoolManager {
     this.persist()
   }
 
-  /**
-   * Drop one family's quota row.
-   *
-   * Used when stored numbers provably cannot be attributed to this account —
-   * `updateAccountQuotas` only merges, so an untrustworthy row would otherwise
-   * survive every refresh.
-   */
+  /** Drop one family's quota row so untrustworthy cached data cannot survive refresh. */
   clearQuotaFamily(id: string, family: ModelFamily): void {
     const acc = this.getAccount(id)
     if (!acc?.quotas || acc.quotas[family] === undefined) return
@@ -454,20 +438,10 @@ export class AccountPoolManager {
     }
   }
 
-  /** Records a successful run, clearing failure counter and authRequired flag for the family. */
-  recordSuccess(id: string, family: ModelFamily): void {
-    this.admin.recordSuccess(id, family)
-  }
+  recordSuccess(id: string, family: ModelFamily): void { this.admin.recordSuccess(id, family) }
+  hasDedicatedGroup(id: string, family: ModelFamily): boolean { return this.getAccount(id)?.dedicatedGroups?.includes(family) === true }
 
-  /** True when this account has reported a dedicated quota group for `family`. */
-  hasDedicatedGroup(id: string, family: ModelFamily): boolean {
-    return this.getAccount(id)?.dedicatedGroups?.includes(family) === true
-  }
-
-  /**
-   * Remember that `family` has its own quota group on this account.
-   * Persists only on an actual change so a steady-state poll stays write-free.
-   */
+  /** Remember that `family` has its own quota group on this account. */
   noteDedicatedGroup(id: string, family: ModelFamily): void {
     const acc = this.getAccount(id)
     if (!acc) return
@@ -484,16 +458,7 @@ export class AccountPoolManager {
     this.persist()
   }
 
-  /**
-   * Reset cooldown timers.
-   *
-   * `includeQuotaBench` (set by the user-facing `/agy clear-cooldown` command
-   * and its HTTP twin) ALSO lifts the proactive low-quota rotation for the
-   * cached snapshot. The override records that snapshot's `updatedAt`, so the
-   * safety gate re-arms as soon as a poll produces fresher data. Internal
-   * callers (orphan release, CLI quota cleanup) leave it off: they only mean to
-   * drop a 429 timer.
-   */
+  /** Reset cooldown timers (`includeQuotaBench` also lifts proactive low-quota benching). */
   clearCooldown(id?: string, family?: ModelFamily, includeQuotaBench = false): void {
     this.admin.clearCooldown(id, family, includeQuotaBench)
   }
@@ -539,7 +504,7 @@ export class AccountPoolManager {
     const candidates = this.data.accounts.filter(
       (acc) =>
         this.isAccountEligibleForModel(acc, family, model, now) &&
-        (quotaModel === undefined || quotaModel === '' || isModelQuotaClear(acc, family, quotaModel, now)),
+        (quotaModel === undefined || quotaModel === '' || isModelQuotaClear(acc, family, quotaModel, now, this.lowQuotaCooldownGetter())),
     )
     if (candidates.length === 0) return null
     const policy = this.policyGetter()
@@ -587,6 +552,6 @@ export class AccountPoolManager {
 
   /** Earliest moment ANY enabled account can serve `family` again. */
   getEarliestAvailableCountdown(family: ModelFamily): number | null {
-    return earliestAvailableCountdown(this.data.accounts, family)
+    return earliestAvailableCountdown(this.data.accounts, family, Date.now(), undefined, this.lowQuotaCooldownGetter())
   }
 }

@@ -122,6 +122,10 @@ export class WarmupService {
       if (fam !== 'unknown') this.pool.recordSuccess?.(account.id, fam)
       this.pool.recordModelSuccess?.(account.id, model)
     } else {
+      if (res.status === 429) {
+        const fam = modelFamilyOf(model)
+        if (fam !== 'unknown') this.pool.recordFailure?.(account.id, fam, res.error || '429 Rate Limit')
+      }
       this.history.record(manualFailureKey, now)
     }
     return {
@@ -225,6 +229,9 @@ export class WarmupService {
           this.history.record(`${identity}:${target.family}:parked:${target.model}`, now)
           this.log(`[Warmup] ${target.model} is unavailable upstream — parking ${target.family} for 24h`)
         } else {
+          if (res.status === 429) {
+            this.pool.recordFailure?.(account.id, target.family, res.error || '429 Rate Limit')
+          }
           this.history.record(target.failureKey, now)
         }
       }
@@ -296,6 +303,7 @@ export class WarmupService {
         historyEntries: this.history.entriesSnapshot(),
         outcomes: this.lastAccountOutcomes,
         catalogModelsFor: (id) => this.discoveredCatalogModels(id),
+        lowQuotaCooldown: this.config().lowQuotaCooldown,
       }),
     }
   }
@@ -344,7 +352,7 @@ export class WarmupService {
       }
       if (options.model) {
         const fam = modelFamilyOf(options.model)
-        if (!options.force && isFamilyCooling(account, fam, now)) {
+        if (!options.force && isFamilyCooling(account, fam, now, this.config().lowQuotaCooldown)) {
           results = [skippedWarmupResult(account, options.model, `${fam} family is cooling down`)]
           return results
         }
@@ -380,6 +388,7 @@ export class WarmupService {
         isCoolingDown: (key, cooldownMs) => this.history.checkCooldown(key, cooldownMs, now),
         lastRecordedAt: (key) => this.history.lastRecordedAt(key),
         hasModelSpecificPark: (id, fam) => this.history.hasPrefix(`${id}:${fam}:parked:`),
+        lowQuotaCooldown: cfg.lowQuotaCooldown,
       })
       if (plan.kind === 'skip') {
         results = [skippedWarmupResult(account, plan.model, plan.reason, true)]
@@ -433,6 +442,7 @@ export class WarmupService {
       isCoolingDown: (key, cooldownMs) => this.history.checkCooldown(key, cooldownMs, now),
       lastRecordedAt: (key) => this.history.lastRecordedAt(key),
       hasModelSpecificPark: (id, fam) => this.history.hasPrefix(`${id}:${fam}:parked:`),
+      lowQuotaCooldown: cfg.lowQuotaCooldown,
     })
     return plan.kind === 'targets' && plan.targets.length > 0
   }

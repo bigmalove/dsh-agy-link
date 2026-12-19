@@ -1,10 +1,13 @@
 // Pure extraction and formatting helpers for post-turn background wakeups.
 import type { Message } from '@deepseek-ai/dsh-llm'
-import type { ReadableRecordingLike, ResolvedBackgroundWork } from '../../common/background-types.ts'
+import { isScheduleToolName, type ReadableRecordingLike, type ResolvedBackgroundWork } from '../../common/background-types.ts'
 import type { AgyEvent } from '../../common/types.ts'
 import { isAgyLinkNoticeSource } from '../../common/agy-link-source.ts'
 import { pick, unwrapMcpTool } from '../../provider/mirror/args.ts'
 import { parseBackgroundHandoff } from './handoff-parse.ts'
+
+/** Defensive upper bound for model-provided one-shot schedule delays. */
+export const MAX_SCHEDULE_DELAY_MS = 366 * 24 * 60 * 60 * 1000
 
 const BACKGROUND_TOOL_NAMES = new Set([
   'run_command',
@@ -226,7 +229,7 @@ export function extractAttemptBackgroundSignals(
       }
     }
 
-    if (name === 'schedule') {
+    if (isScheduleToolName(name)) {
       const cron = pick(input, 'CronExpression', 'cron_expression')
       const duration = numArg(input, 'DurationSeconds', 'duration_seconds')
       const prompt = pick(input, 'Prompt', 'prompt') ?? 'Check scheduled task progress and continue.'
@@ -265,7 +268,7 @@ export function extractAttemptBackgroundSignals(
           ts: evTs,
           item: {
             stepKey: ev.stepKey,
-            delayMs: Math.max(500, Math.round(duration * 1000)),
+            delayMs: Math.max(500, Math.min(MAX_SCHEDULE_DELAY_MS, Math.round(duration * 1000))),
             durationSeconds: duration,
             prompt: clipText(prompt, 500),
             timerCondition: cond,
@@ -355,7 +358,7 @@ export function extractAttemptBackgroundSignals(
     for (let j = cand.index + 1; j < rec.length; j++) {
       const later = rec.eventAt(j)
       if (!later || later.kind !== 'step') continue
-      if (later.stepKind === 'tool' && later.tool?.name.toLowerCase() !== 'schedule') {
+      if (later.stepKind === 'tool' && !isScheduleToolName(later.tool?.name)) {
         sawSubstantialLaterWork = true
         break
       }

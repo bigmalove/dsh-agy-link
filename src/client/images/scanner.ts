@@ -2,11 +2,12 @@
 import { observeBodyMutations } from '../dom-observer.ts';
 import { isInteractionLocked, onScrollSettle } from '../scroll-guard.ts';
 import { translateOr } from '../i18n-bridge.ts';
-import { buildMediaUrl, getOrigin, isImageFile, isVideoFile, isAudioFile, isLocalFilePath, openInSystem, shouldUseBuiltInMediaOnly } from './media.ts';
+import { buildMediaUrl, getOrigin, isImageFile, isVideoFile, isAudioFile, isLocalFilePath, openInSystem, shouldUseBuiltInMediaOnly, isMediaLinkEnhancementEnabled } from './media.ts';
 import { enhanceAudioLink } from './audio.ts';
 import { openLightbox, setLightboxSidebarOpener, showToast } from './lightbox.ts';
 import { hasRelevantMutation } from './mutation-filter.ts';
 import { injectStyles } from './styles.ts';
+import { localImageMatches, pickLocalImage } from './alt-span-match.ts';
 
 /**
  * Cached client context. `installImageEnhancer` receives it from `apply(ctx)` so
@@ -99,10 +100,10 @@ function sessionFileAddress(sessionId: string, filePath: string): string {
  */
 export function normalizeLocalPath(raw: string): string {
   let p = raw.trim()
-  if (p.startsWith('file://')) {
-    p = p.slice(7)
-    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1)
-  }
+  if (p.startsWith('file://')) p = p.slice(7)
+  // Windows drive paths may arrive with leading slashes even without file://
+  // (issue #369); POSIX absolute paths are untouched because they lack a drive.
+  p = p.replace(/^\/+([A-Za-z]:)/, '$1')
   const [pathPart] = p.split(/[?#]/)
   return decodePercent(pathPart ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 }
@@ -276,7 +277,9 @@ function enhanceAltSpans(): void {
   for (let i = 0; i < unenhancedSpans.length; i++) {
     const span = unenhancedSpans[i];
     if (!span) continue;
-    const container = span.closest<HTMLElement>('div[class*="_markdown_"], [data-markdown-variant]');
+    const container = span.closest<HTMLElement>(
+      'div[class*="_markdown_"], div[class$="_markdown"], div[class*="_markdown "], [data-markdown-variant]',
+    );
     if (container) {
       seenContainers.add(container);
     } else {
@@ -292,12 +295,7 @@ function enhanceAltSpans(): void {
     container.setAttribute(ALT_MD_ATTR, altFingerprint(mdText));
     if (!mdText) continue;
 
-    const imgMatches: Array<{ alt: string; target: string }> = [];
-    const re = /!\[(.*?)\]\((file:\/\/\/[^\s)]+|file:\/\/[^\s)]+|[A-Za-z]:[\\/][^\s)]+|\/home\/[^\s)]+|\/mnt\/[a-zA-Z]\/[^\s)]+|\\\\wsl\.localhost\\[^\s)]+)\)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(mdText)) !== null) {
-      imgMatches.push({ alt: m[1] ?? '', target: m[2] ?? '' });
-    }
+    const imgMatches = localImageMatches(mdText);
     if (imgMatches.length === 0) {
       for (let j = 0; j < allSpans.length; j++) {
         const span = allSpans[j];
@@ -311,12 +309,14 @@ function enhanceAltSpans(): void {
       if (!span || span.dataset.agyEnhanced === 'true') continue;
       span.dataset.agyAltScanned = 'true';
 
-      const altText = (span.textContent ?? '').trim();
-      const match = imgMatches.find((im) => im.alt.trim() === altText) ?? imgMatches[j];
+      const rawAltText = (span.textContent ?? '').trim();
+      const match = pickLocalImage(imgMatches, rawAltText, j);
       if (!match) continue;
+      const altText = match.alt.trim() || rawAltText;
 
       span.dataset.agyEnhanced = 'true';
-      const mediaUrl = buildMediaUrl(match.target);
+      const target = normalizeLocalPath(match.target);
+      const mediaUrl = buildMediaUrl(target);
 
       const card = document.createElement('div');
       card.className = 'agy-image-card';
@@ -348,7 +348,7 @@ function enhanceAltSpans(): void {
 
       thumbWrap.onclick = (e) => {
         e.stopPropagation();
-        openLightbox(mediaUrl, altText || 'Image Preview', match.target);
+        openLightbox(mediaUrl, altText || 'Image Preview', target);
       };
 
       span.style.display = 'none';
@@ -369,6 +369,7 @@ function enhanceImageLink(link: HTMLAnchorElement, rawHref: string, resolvedHref
 
   // Intercept clicking on the filename itself so local file preview opens in Lightbox
   link.addEventListener('click', (e) => {
+    if (!isMediaLinkEnhancementEnabled()) return;
     if ((e.target as HTMLElement)?.closest?.('.agy-image-link-chip')) return;
     e.preventDefault();
     e.stopPropagation();
@@ -384,12 +385,14 @@ function enhanceImageLink(link: HTMLAnchorElement, rawHref: string, resolvedHref
     badge.innerHTML = '<span class="agy-image-chip-icon"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;display:inline-block;"><path d="M1 8s3-5.5 7-5.5S15 8 15 8s-3 5.5-7 5.5S1 8 1 8z"/><circle cx="8" cy="8" r="2.5"/></svg></span><span class="agy-image-chip-text">' + translateOr('image.previewChip', 'Preview') + '</span>';
 
     badge.onclick = (e) => {
+      if (!isMediaLinkEnhancementEnabled()) return;
       e.preventDefault();
       e.stopPropagation();
       openLightbox(mediaUrl, linkText, pathToUse);
     };
 
     badge.onkeydown = (e) => {
+      if (!isMediaLinkEnhancementEnabled()) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
@@ -408,6 +411,7 @@ function enhanceVideoLink(link: HTMLAnchorElement, rawHref: string, resolvedHref
   const linkText = (link.textContent ?? 'Video').replace(/播放$/, '').trim();
 
   link.addEventListener('click', (e) => {
+    if (!isMediaLinkEnhancementEnabled()) return;
     if ((e.target as HTMLElement)?.closest?.('.agy-image-link-chip')) return;
     e.preventDefault();
     e.stopPropagation();
@@ -423,12 +427,14 @@ function enhanceVideoLink(link: HTMLAnchorElement, rawHref: string, resolvedHref
     badge.innerHTML = '<span class="agy-image-chip-icon"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></span><span class="agy-image-chip-text">' + translateOr('image.playChip', 'Play') + '</span>';
 
     badge.onclick = (e) => {
+      if (!isMediaLinkEnhancementEnabled()) return;
       e.preventDefault();
       e.stopPropagation();
       openLightbox(mediaUrl, linkText, pathToUse);
     };
 
     badge.onkeydown = (e) => {
+      if (!isMediaLinkEnhancementEnabled()) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
@@ -464,6 +470,7 @@ function enhanceFileLink(link: HTMLAnchorElement, rawHref: string, resolvedHref:
   // The link text is the affordance: clicking it opens the native right Sidebar
   // (no extra badge), falling back to the OS opener when no Sidebar can take it.
   link.addEventListener('click', (e) => {
+    if (!isMediaLinkEnhancementEnabled()) return;
     if ((e.target as HTMLElement)?.closest?.('.agy-image-link-chip')) return;
     e.preventDefault();
     e.stopPropagation();
@@ -472,6 +479,7 @@ function enhanceFileLink(link: HTMLAnchorElement, rawHref: string, resolvedHref:
 }
 
 function enhanceLinks(): void {
+  if (!isMediaLinkEnhancementEnabled()) return;
   const links = document.querySelectorAll<HTMLAnchorElement>(
     'a[href]:not([data-agy-link-scanned]):not([data-agy-link-enhanced]):not([data-agy-video-enhanced]):not([data-agy-audio-enhanced]):not([data-agy-file-enhanced])',
   );
@@ -525,6 +533,7 @@ function scheduleImageScan(delayMs = 100): void {
 }
 
 function handleGlobalLinkClick(e: MouseEvent): void {
+  if (!isMediaLinkEnhancementEnabled()) return;
   const target = e.target as HTMLElement | null;
   const a = target?.closest('a') as HTMLAnchorElement | null;
   if (!a) return;

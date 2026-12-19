@@ -1,5 +1,6 @@
 // Domain types and models for the Antigravity Multi-Account Pool & Sequential Drain.
 
+import type { UpstreamRefusalKind } from './upstream-refusal.ts'
 import { EFFORT_SUFFIX_RE } from './reasoning.ts'
 export { GEMINI_KEY_ACCOUNT_ID, GEMINI_KEY_ACCOUNT_PREFIX, extractGeminiKeyId, geminiKeyAccountId, isGeminiKeyAccountId, type RouteTier } from './routing-types.ts'
 
@@ -71,10 +72,15 @@ export function sharedArgonPeerFamily(
  * when Argon shares the Gemini Models group (`argonSharesGoogleGroup`).
  */
 export function effectiveFamilyCooldown(
-  _acc: ManagedAccount | null | undefined,
-  _family: ModelFamily,
+  acc: ManagedAccount | null | undefined,
+  family: ModelFamily,
 ): FamilyCooldownState | undefined {
-  return undefined
+  const direct = acc?.cooldowns?.[family]
+  const peerFam = sharedArgonPeerFamily(acc, family)
+  const peer = peerFam ? acc?.cooldowns?.[peerFam] : undefined
+  if (!direct) return peer
+  if (!peer) return direct
+  return peer.cooldownUntil > direct.cooldownUntil ? peer : direct
 }
 
 /**
@@ -268,10 +274,12 @@ export type QuotaUnavailableReason =
    * in the poll (issue #137).
    */
   | 'no_summary_access'
-  /** Google requires web verification (`403 PERMISSION_DENIED` + `VALIDATION_REQUIRED`). */
-  | 'validation_required'
-  /** Account suspended (`403 PERMISSION_DENIED` + `TOS_VIOLATION`). */
-  | 'tos_violation'
+  /**
+   * Google account sanctions — web verification (`403 PERMISSION_DENIED` +
+   * `VALIDATION_REQUIRED`) or suspension (`TOS_VIOLATION`). These ARE the
+   * shared refusal kinds, so a reason id can never drift from its pattern.
+   */
+  | UpstreamRefusalKind
   | 'auth'
   | 'unreachable'
   | 'partial'
@@ -340,6 +348,7 @@ export function accountHasArgon(
   catalog?: { source?: string; models?: readonly { id: string }[] } | null,
 ): boolean {
   if (!acc) return false
+  if (acc.planTier === 'free' || acc.planTier === 'plus') return false
 
   // 1. Authoritative quota bucket explicitly exists
   if (acc.quotas?.argon !== undefined) return true
@@ -352,8 +361,13 @@ export function accountHasArgon(
   if (acc.quotas?.google?.models?.some((m) => isArgonModel(m.modelId))) return true
   if (isArgonModel(acc.quotas?.google?.description)) return true
 
-  // 4. Authoritative negative only when the Google group reported a PER-MODEL breakdown
+  // 4. Authoritative negative when Google reported a per-model breakdown OR
+  //    explicitly enumerated Gemini 4 / Hydrogen members without Argon.
   if (Array.isArray(acc.quotas?.google?.models)) {
+    return false
+  }
+  const googleDesc = acc.quotas?.google?.description
+  if (typeof googleDesc === 'string' && /gemini\s*4|hydrogen/i.test(googleDesc)) {
     return false
   }
 
@@ -546,25 +560,13 @@ export interface AccountPoolData {
   primaryAccountId?: string
   /** True after deleting the system-HOME primary while other accounts remain. */
   primaryDismissed?: boolean
-  /**
-   * Set once the primary (system-HOME) slot has been seeded. A missing primary
-   * while this is true means the user deleted it on purpose, so boot must NOT
-   * re-create it (first install is the only time the slot is auto-added).
-   */
+  /** Set once primary is seeded so a user-deleted primary is not auto-recreated. */
   primarySeeded?: boolean
   /** Currently active account id per model family for sticky sequential drain */
   activeAccountIds?: Partial<Record<ModelFamily, string>>
   /** Active account id while serving L2 AI Credits overage fallback. */
   activeCreditsAccountId?: string
-  /**
-   * Account of the most recent agy spawn that belonged to the `google` family.
-   *
-   * NOT the account a session is using: selection is per family, so the
-   * console reads `activeAccountIds[family]` (a real per-family pin) and the
-   * conversation header reads `/session-view` (family of the selected model).
-   * Kept for the `google` readouts that predate family scoping and for
-   * last-resort fallbacks.
-   */
+  /** Last agy spawn account for `google`; console reads `activeAccountIds[family]`. */
   lastActiveAccountId?: string
   /** Timestamp of the most recent explicit user account switch/pin (overrides older session stickiness) */
   manualPinAt?: number
@@ -583,8 +585,8 @@ export function defaultPoolData(): AccountPoolData {
   return {
     version: 1,
     mode: 'sequential',
-    defaultCooldownMs: 0,
-    maxCooldownMs: 0,
+    defaultCooldownMs: 15 * 60 * 1000, // 15 minutes (hardened from 10m)
+    maxCooldownMs: 60 * 60 * 1000,    // 60 minutes
     accounts: [],
   }
 }

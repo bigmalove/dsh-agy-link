@@ -1,5 +1,325 @@
 # Changelog
 
+## 0.6.180 (2026-12-18)
+
+### English
+
+- **Fix(client): support DSH 0.3.0 CSS module hash-prefix markdown classes (PR #392, thanks @bslab-cn).** Ask-list decision cards and image alt-span scanning now match `_8_ESW_markdown` / `nPIxmG_markdown _8_ESW_compact` containers while still excluding non-conversation `markdownPayload` classes.
+- **Feat(client): support alphanumeric ask-list option labels while ignoring checkboxes (PR #393, thanks @bslab-cn).** `[A]`, `[B]`, `[3a]`, `[b2]`, and full-width `【C2】` labels are recognized as ask-list options, while `[x]`, `[X]`, and `[ ]` markdown checkboxes are left untouched.
+- **Feat(ecosystem): safely follow in-home rule symlinks during pool sync (PR #394, thanks @bslab-cn).** Rule allowlist files that are symlinks are synced when the resolved realpath stays inside the primary root, is a regular file, and is not sensitive; out-of-root and sensitive symlink targets remain blocked.
+
+### 中文
+
+- **修复(client)：支持 DSH 0.3.0 CSS module 哈希前缀的 markdown 类名（PR #392，感谢 @bslab-cn）。** 决策卡与图片 alt-span 扫描现在能识别 `_8_ESW_markdown` / `nPIxmG_markdown _8_ESW_compact` 容器，同时仍排除非会话 `markdownPayload` 类。
+- **功能(client)：支持字母数字 ask-list 选项标签并忽略复选框（PR #393，感谢 @bslab-cn）。** 识别 `[A]`、`[B]`、`[3a]`、`[b2]` 及全角 `【C2】`，同时不改动 `[x]`、`[X]`、`[ ]` markdown 复选框。
+- **功能(ecosystem)：池同步时安全跟随主目录内规则符号链接（PR #394，感谢 @bslab-cn）。** 当解析后的真实路径位于主根、为普通文件且不敏感时才同步规则白名单文件，越界或敏感符号链接目标保持禁止。
+
+### English
+
+- **Feat(gemini-app): real macOS Gemini.app driver, single-owner Gemini routing, and one model lineup.** The macOS driver no longer shells out to a `cua-driver` binary that never existed: it reads the true bundle id (`com.google.GeminiMacOS`) and app version via `defaults`, and drives the live window through the system `osascript` Accessibility bridge (probe composer/model/connected folder, open a new task, set the composer `AXValue`, press 发送, press 停止). `probeCapabilities()` now reports `appRunning` / `accessibilityGranted` / `appVersion` / `activeModel` / `connectedFolder` / `detectedAccountHint` / `diagnosticError`, and the console card renders that live state instead of a hardcoded "就绪"; a disconnected desktop shows `未连接桌面端` with the real diagnostic and can never claim 当前使用.
+- **Fix(gemini-app): "当前使用" is exclusive across the OAuth pool and the Gemini App channel.** `GeminiAppConfig.active` is the single Gemini-family ownership flag: **设为当前** on a Gemini App card claims it, making an OAuth account active (`/pool/set-active`) or disabling the channel clears it, and `AccountsPanel` hides the OAuth Gemini 当前使用/pin while the channel owns the route. While it is set, `AgyAdapter.stream()` delegates Gemini-family chat turns to `GeminiTaskAdapter` instead of spawning the `agy` CLI, so the card and the conversation finally agree.
+- **Fix(gemini-app): correct, shared model lineup.** The provider advertised a non-existent `gemini-4-argon` desktop model. `src/common/gemini-app-models.ts` is now the only source (`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon`, with the app's own role labels), consumed by the adapter, the console model catalog and the dispatch guard.
+- **Fix(gemini-app): one stable handoff directory per workspace.** `.gemini-handoff/<jobId>/` made Gemini.app raise a folder-access dialog for every task. Jobs now share `<workdir>/.gemini-handoff/` with job-scoped file names (`prompt-<job>.md`, `progress-<job>.jsonl`, `result-<job>.md`); `cleanupHandoffJob()` removes only that job's files. The folder permission is therefore asked once per workspace.
+- **Fix(gemini-app): local account hint is no longer dressed up as an email.** The badge reads `本机账号 user1 (q***19)` (Gemini.app's local slot plus its own redacted hint) and explains that the real address is encrypted by the app; an explicit email can still be entered in the add form.
+- **Fix(client): `OverflowMenu` and the inline editor are shared primitives** used by OAuth cards, Gemini Key cards and Gemini App cards, so per-card action menus stop diverging.
+
+### 中文
+
+- **特性(gemini-app)：macOS 驱动真正打通 Gemini.app、Gemini 路线单一归属、模型列表单一真源。** macOS 驱动不再调用本机根本不存在的 `cua-driver`：改为读取真实 bundle id（`com.google.GeminiMacOS`）与版本号（`defaults`），并通过系统自带 `osascript` 辅助功能桥真实操作运行中的窗口（探测输入框/模型/已挂载目录、发起新对话、写入 `AXValue`、点「发送」、点「停止」）。`probeCapabilities()` 现在返回 `appRunning` / `accessibilityGranted` / `appVersion` / `activeModel` / `connectedFolder` / `detectedAccountHint` / `diagnosticError`，控制台卡片据此渲染真实状态而不是写死的「就绪」；桌面端不可用时显示「未连接桌面端」与真实诊断，且绝不会误标「当前使用」。
+- **修复(gemini-app)：「当前使用」在 OAuth 账号池与 Gemini App 通道之间互斥。** 新增 `GeminiAppConfig.active` 作为 Gemini 家族唯一归属标记：Gemini App 卡片点「设为当前」即接管，OAuth 账号被设为当前（`/pool/set-active`）或通道关闭时自动清除；归属通道时 `AccountsPanel` 隐藏 OAuth 的 Gemini「当前使用」与 pin。归属期间 `AgyAdapter.stream()` 把 Gemini 家族回合委托给 `GeminiTaskAdapter`，不再启动 `agy` CLI，卡片与会话终于一致。
+- **修复(gemini-app)：模型列表修正并统一复用。** 之前 provider 宣告了桌面端并不存在的 `gemini-4-argon`。现在 `src/common/gemini-app-models.ts` 是唯一真源（`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon`，含 app 自己的角色说明），由 adapter、控制台模型目录与调度守卫共同读取。
+- **修复(gemini-app)：每个工作区使用固定交接目录。** 旧布局 `.gemini-handoff/<jobId>/` 会让 Gemini.app 每个任务都弹一次目录授权。改为所有任务共用 `<workdir>/.gemini-handoff/`，文件按 jobId 命名（`prompt-<job>.md`、`progress-<job>.jsonl`、`result-<job>.md`），`cleanupHandoffJob()` 只删本任务的文件，因此每个工作区只需授权一次。
+- **修复(gemini-app)：本机账号提示不再伪装成邮箱。** 徽标改为「本机账号 user1 (q***19)」（Gemini.app 的本机槽位 + 它自己的脱敏提示），并在 tooltip 说明真实邮箱由 app 加密保存；如需展示完整邮箱仍可在添加表单中手填。
+- **修复(client)：`OverflowMenu` 与内联编辑器成为共享基础组件**，被 OAuth 卡片、Gemini Key 卡片与 Gemini App 卡片复用，避免各卡片操作菜单再次分叉。
+
+## 0.6.179 (2026-12-17)
+
+### English
+
+- **Fix(host): resolve DSH worktree session workspaces via the `workingDirectory` service (issue #390).** `sessionWorkspace` now prefers `workingDirectory.get(session)` (DSH worktree sessions switch directories without changing `session.header.cwd`) and falls back to the legacy header cwd; `collectSessionCwds` / `activeCwds` include live workingDirectory paths alongside header paths so worktree media and `/open` confinement allow the active worktree. Spec updated in `.spec/security-hardening.md`.
+
+### 中文
+
+- **修复(host)：通过 `workingDirectory` 服务解析 DSH worktree 会话工作区（issue #390）。** `sessionWorkspace` 优先读取 `workingDirectory.get(session)`（DSH worktree 会话切换目录时不会修改 `session.header.cwd`），服务缺失或异常时回落到旧的 header cwd；`collectSessionCwds` / `activeCwds` 同时收录实时 workingDirectory 路径与 header 路径，使 worktree 内的媒体与 `/open` 白名单生效。规格同步到 `.spec/security-hardening.md`。
+
+## 0.6.178 (2026-12-17)
+
+### English
+
+- **Fix(agy-bin): self-heal a Windows `agy` self-update that leaves `agy.exe` missing.** agy's own updater renames the running executable to `agy.exe.<FILETIME ticks>.old` and stages `.new`; the 2026-12-17 incident left the swap unfinished with a `.new` that crashes in the Go runtime (`minpc or maxpc invalid`). The resident `agy acp` kept serving from memory until the next respawn (model switch), after which every attempt failed with `AGY_NOT_INSTALLED` (115 probed locations). `resolveAgyBin()` stays a pure probe; the new `resolveAgyBinOrHeal()` falls back to `healAgyBinAfterFailedUpdate()`, which scans the install directories derived from `agyBinCandidates()` for `<exe>.<digits>.old` backups (newest ticks first), copies each candidate to a scratch executable, proves it with a real `--version` run (exit 0 + parsed version, 10 s timeout, `AGY_CLI_DISABLE_AUTO_UPDATE=1`, `windowsHide`) and only then renames it to `agy.exe`. Verification failures are left on disk and reported in `rejected`; an existing executable is never overwritten; a staged `.new` is never used as an install source and, once stale (≥ 60 s), is quarantined as `.new.corrupt-<stamp>-<pid>` while fresh ones (possibly still downloading) are left alone. Host `bin()`, warmup probes and `dsh-agy-image` all use the healing resolver, and the host logs `[agy-bin] restored agy <version> from <backup> ...`. Spec updated in `.spec/process-lifecycle.md`.
+
+### 中文
+
+- **修复(agy-bin)：Windows 下 `agy` 自更新中断导致 `agy.exe` 消失时自动自愈。** agy 自己的更新器会把运行中的可执行文件改名为 `agy.exe.<FILETIME ticks>.old` 并写出 `.new`；2026-12-17 实机遇到换回未完成、且留下的 `.new` 无法启动（Go runtime `minpc or maxpc invalid`）——常驻 `agy acp` 靠内存里的旧进程继续服务，直到下一次重建进程（切模型）后每一轮都报 `AGY_NOT_INSTALLED`（探测 115 个位置）。`resolveAgyBin()` 保持纯探测；新增的 `resolveAgyBinOrHeal()` 在探测为空时回退到 `healAgyBinAfterFailedUpdate()`：从 `agyBinCandidates()` 推导出的安装目录里按 ticks 新→旧找 `<exe>.<纯数字>.old` 备份，先把候选复制成同目录临时可执行文件、用真正的 `--version` 证明可运行（退出码 0 且解析出版本号，10 秒超时、`AGY_CLI_DISABLE_AUTO_UPDATE=1`、`windowsHide`），通过后才改名为 `agy.exe`；校验失败的备份原样保留并计入 `rejected`，已有可执行文件绝不覆盖；`.new` 永不作为安装源，且仅在过期（≥ 60 秒）时改名为 `.new.corrupt-<时间戳>-<pid>` 隔离，新鲜的（可能仍在下载）不触碰。宿主 `bin()`、warmup probe 与 `dsh-agy-image` 都改走自愈解析器，宿主恢复成功时打印 `[agy-bin] restored agy <版本> from <备份> ...`。规格同步到 `.spec/process-lifecycle.md`。
+
+## 0.6.177 (2026-12-17)
+
+### English
+
+- **Fix(quota,models,client): eliminate phantom Argon rows and stale Pro catalogs after Pro → Free downgrade.** `accountHasArgon()` and `collectPlanTierEvidence()` now reject `free`/`plus` tiers, explicit `Gemini 4 Hydrogen`-only group descriptions, and stale pre-downgrade `quotas.argon` timestamps; `AccountsPanel` never renders an empty `Argon · —` bar without a dedicated `quotas.argon` bucket; `buildAccountModelRows()` hides `Orchestrator (Argon)` on starter/Hydrogen-only cards; `setAccountPlanTier()`, REST `no_summary_access` downgrade paths, `runBootHygiene()`, and `ModelCatalog.invalidateAccount()` purge leftover Argon state and stale Pro catalogs automatically.
+- **Feat(acp): multiplex bridged sessions under `mcpConfigScope: acp` (PR #380 thanks @ZhangjiaxinGZS).** Compatible sessions on the same account now share a single ACP process with per-session HMAC routes, step-scoped tool authorization, and `AcpMcpSessionCaches.hold()` protection across in-flight `openSession()` calls (issue #388).
+- **Fix(mcp): reversible >64-char tool aliasing in schema doctor (issue #387) & step-scoped skill catalog forwarding (PR #375 thanks @ZhangjiaxinGZS).** `mcp-sanitize-shim` transparently shortens `mcp_<server>_<tool>` declarations exceeding Gemini's 64-character limit and restores original names on `tools/call`; non-auxiliary turns exposing DSH `skill` receive the inline catalog even when `forwardSystemPrompt=false`, with Windows `context-transfer-file` `utimes` compatibility fixed.
+- **Perf & DX: async maintenance sweeps (PR #368 thanks @xiaobaifly7), `askDefaultEffort` (PR #366 thanks @xiaobaifly7), and coalesced pool writes.** Deferred maintenance sweeps run with `fs/promises` and stop cleanly on dispose/reaping; `agy_ask` honors `askDefaultEffort` when no effort is named; `AccountPoolManager.batch()` coalesces multi-step quota/hygiene writes into a single atomic `pool.json` persist.
+
+### 中文
+
+- **修复(quota,models,client)：彻底清除 Pro 降级 Free 后的幽灵 Argon 栏与陈旧 Pro 目录残留。** `accountHasArgon()` 与 `collectPlanTierEvidence()` 现在否决 `free`/`plus` 套餐、仅含 `Gemini 4 Hydrogen` 的组描述及早于 `quotas.google` 的旧 `quotas.argon` 时间戳；`AccountsPanel` 禁止在缺少 `quotas.argon` 账本时渲染空的 `Argon · —` 配额栏；`buildAccountModelRows()` 对 Starter/仅 Hydrogen 账号隐藏 `Orchestrator (Argon)`；`setAccountPlanTier()`、REST `no_summary_access` 降级路径、`runBootHygiene()` 与 `ModelCatalog.invalidateAccount()` 自动清除残留 Argon 状态并失效旧 Pro 模型目录。
+- **特性(acp)：`mcpConfigScope: acp` 下同账号多会话进程复用（PR #380，感谢 @ZhangjiaxinGZS）。** 同账号且启动参数兼容的会话可共享同一 ACP 进程，结合会话级 HMAC 路由、步骤作用域工具授权与 `openSession()` 期间的 `AcpMcpSessionCaches.hold()` 打开期护栏（issue #388）避免并发误删缓存。
+- **修复(mcp)：schema doctor 超过 64 字符工具名可逆别名映射（issue #387）与按步骤暴露技能目录（PR #375，感谢 @ZhangjiaxinGZS）。** `mcp-sanitize-shim` 对超长 `mcp_<server>_<tool>` 工具名生成防冲突短别名并在 `tools/call` 入站时透明还原；暴露 DSH `skill` 的非辅助步骤即使 `forwardSystemPrompt=false` 也内联发送技能目录，并修复 Windows 下 `context-transfer-file` 的 `utimes` `EPERM` 兼容问题。
+- **性能与配置：异步维护清扫（PR #368，感谢 @xiaobaifly7）、`askDefaultEffort`（PR #366，感谢 @xiaobaifly7）与池写盘合并。** 后台维护改用 `fs/promises` 并支持在退出/收割阶段安全中止；`agy_ask` 支持 `askDefaultEffort` 配置；`AccountPoolManager.batch()` 将单次刷新/自检中的多次状态变更合并为单次原子 `pool.json` 写盘。
+
+## 0.6.176 (2026-12-17)
+
+### English
+
+- **Fix(mcp): preserve unreadable MCP config and retry failed restores (issue #379, PR #384 thanks @yuxuan-fan).** MCP config/ecosystem sync now distinguishes missing files (only `ENOENT` may initialize) from unreadable/truncated/BOM-prefixed files, preserving original bytes with a warning instead of overwriting settings. Failed restores keep one deduplicated pending record per `(file, key)` and retry on later syncs/teardown, including while the bridge is disabled/absent; active schema-doctor wrappers are undone when a target leaves the configured scope or the shim disappears; rejected writes are not marked registered. Spec updated in `.spec/security-hardening.md`.
+
+### 中文
+
+- **修复(mcp)：保留不可读的 MCP 配置并重试失败的恢复（issue #379，PR #384，感谢 @yuxuan-fan）。** MCP 配置与生态同步现在区分“文件不存在”（仅 `ENOENT` 才允许初始化）与“存在但不可读/截断/带 BOM”，后者保留原字节并告警而不是覆盖设置。失败的恢复按 `(file, key)` 去重保留一条待恢复记录，在后续同步/退出时重试，即使 bridge 已禁用/不存在也会重试；目标移出当前 `mcpConfigScope` 或 shim 消失时会撤销活跃的 schema-doctor 包装；写入被拒绝不会误记为已注册。规格已同步到 `.spec/security-hardening.md`。
+
+## 0.6.175 (2026-12-17)
+
+### English
+
+- **Fix(acp): key resident session reuse by normalized MCP config fingerprint (#378, PR #383 thanks @yuxuan-fan).** A cached ACP session is reused only when its normalized MCP server config matches (key/server/env order-insensitive, `args` order-sensitive, excluding the hot-swappable `DSH_MCP_ROUTE`); on mismatch the stale session is confirmed-closed and reopened with the new catalog, and an unconfirmed close fails closed instead of serving stale tools. Only a truncated hash prefix is logged, never config plaintext.
+- **Fix(bridge): surface the Full access approval-preset trap in the bridge diagnostic (PR #385 thanks @yuxuan-fan).** When the subagent relay is fully configured (`mcpBridge` + `mcpUseHostToolPolicy` + `acp` + `host-only`) and subagent tools are present, `bridgeDiagnostic.approvalPresetHint` warns that DSH's Full access preset (`approval: never`) auto-denies approval-requiring bridged calls and points to an approval-enabled preset such as Workspace Write. No security default or approval policy was changed.
+
+### 中文
+
+- **修复(acp)：按规范化 MCP 配置指纹复用常驻会话（#378，PR #383，感谢 @yuxuan-fan）。** 仅当规范化后的 MCP server 配置一致时才复用缓存的 ACP 会话（对 key/server/env 顺序不敏感、`args` 顺序敏感、忽略可热切换的 `DSH_MCP_ROUTE`）；配置变化时先确认关闭旧会话再用新目录重开，关闭无法确认则 fail-closed，绝不继续提供陈旧工具目录。日志仅记录截断哈希，不泄露配置明文。
+- **修复(bridge)：在桥接诊断中提示 Full access 审批预设陷阱（PR #385，感谢 @yuxuan-fan）。** 当 subagent relay 完整配置（`mcpBridge` + `mcpUseHostToolPolicy` + `acp` + `host-only`）且存在 subagent 工具时，`bridgeDiagnostic.approvalPresetHint` 会提示 DSH 的 Full access 预设（`approval: never`）会自动拒绝需要审批的桥接调用，并指向 Workspace Write 等启用审批的预设；未改变任何安全默认值或审批策略。
+
+## 0.6.174 (2026-12-17)
+
+### English
+
+- **Fix(provider): keep compaction-card context overhead accurate on resumed and multi-step fresh turns (issue #373 follow-up, PR #381 thanks @yuxuan-fan).** `lastContextOverheadTokens` is now measured only on a fresh conversation (where the prompt carries everything sent) and from the turn's **first** measured step usage rather than a later tool-expanded step; resumed turns preserve the overhead measured when the conversation was fresh. This stops the history itself from being recorded as fixed overhead and fixes cards that reported `afterTokens > beforeTokens` (e.g. `29.9k → 31.4k, -0%`).
+
+### 中文
+
+- **修复(provider)：让压缩卡片的上下文开销在续跑与多步新会话中保持准确（issue #373 后续，PR #381，感谢 @yuxuan-fan）。** `lastContextOverheadTokens` 现在只在新会话（prompt 携带全部发送内容）测量，并取该回合**首个**实测 step usage 而不是被工具输出撑大的后续 step；续跑回合保留新会话时测得的固定开销。这样历史内容不会被误记为固定开销，也修复了卡片出现 `afterTokens > beforeTokens`（如 `29.9k → 31.4k, -0%`）的问题。
+
+## 0.6.173 (2026-12-16)
+
+### English
+
+- **Fix(provider): report accurate compaction-card `afterTokens` (issue #373).** `afterTokens` now combines a CJK-aware prompt token estimate (ASCII ~3.5 chars/token, non-ASCII ~1 token per UTF-16 unit) with the fixed context overhead measured on the previous confirmed turn (`lastInputTokens − estimated prompt`: agy system prompt, built-in tools and DSH MCP schemas), persisted on the binding across success/failure/interim writes. Prompts with CJK text no longer read as artificially tiny after compaction, and the card now tracks the real post-compaction context size instead of only the user prompt. Assistant prose quoting fenced `<compacted-summary>` examples is also excluded from compaction-artifact detection (building on v0.6.172's tool-result and keyword exclusions).
+
+### 中文
+
+- **修复(provider)：让压缩卡片的 `afterTokens` 反映真实上下文规模（issue #373）。** `afterTokens` 现在由 CJK 感知的 prompt token 估算（ASCII 约 3.5 字符/token，非 ASCII 每个 UTF-16 码元约 1 token）加上上一确认回合实测的固定上下文开销（`lastInputTokens − 估算 prompt`：agy 系统提示、内置工具与 DSH MCP tool schemas）组成，并随绑定在成功/失败/early binding 写入间保留。含中文的 prompt 不再被严重低估，卡片也能反映压缩后的真实上下文大小而不只是用户问题。同时排除助手正文中 fenced code block 引用的 `<compacted-summary>` 示例（在 v0.6.172 排除工具结果与关键词提及的基础上）。
+
+## 0.6.172 (2026-12-16)
+
+### English
+
+- **Fix(provider,acp): eliminate false compaction loops triggered by `read_file` on `context-transfer` digests and in-place tool pruning.** `compactionSurface()` and `hasCompactionArtifact()` now ignore `tool` / `tool-result` messages when identifying `<compacted-summary>` or `compact-checkpoint` artifacts (while still counting their characters toward surface-shrink detection), and `buildDigest()` / `buildCompactionPrompt()` neutralize historical `<compacted-summary>` tags into `[compacted-summary]`. In-place `compaction/prune` shrinks no longer re-scrape stale checkpoint summaries or report synthetic `items=1` drops, and `persistInterimAcpBinding()` preserves `lastSurfaceChars` and `lastCompactionKey`.
+- **Fix(provider,host,acp): preserve earlier unresolved requests during mid-turn (`next-step`) steers.** When a user sends follow-up message(s) while the current turn is still executing tool steps (`binding.interrupted !== true` and no completed non-tool-call assistant reply in between), `acquireSessionOwnership()` now supersedes the in-flight run without setting `binding.interrupted = true`, injects `MID_TURN_STEER_NOTICE` instead of the `"do not continue"` `INTERRUPTION_NOTICE`, and `buildChatPromptText()` carries all unresolved human messages in the turn together. Fresh ACP sessions also seed their interim `lastMessageCount` and surface watermarks from `input.messages` on first output instead of `0`, preventing mid-turn steers from re-packing prior turns into a `foreign` `[CURRENT REQUEST — answer this and only this]` wrapper. Manual Stops and full-task replacements retain the existing `INTERRUPTION_NOTICE` isolation.
+
+### 中文
+
+- **修复(provider,acp)：消除读取 `context-transfer` 与工具结果原地剪枝导致的假压缩循环。** `compactionSurface()` 与 `hasCompactionArtifact()` 在识别 `<compacted-summary>` / `compact-checkpoint` 时严格排除 `tool` / `tool-result` 消息（字符总长仍计入表面收缩检测），`buildDigest()` 与 `buildCompactionPrompt()` 也会将历史摘要标签中性化为 `[compacted-summary]`；纯 `compaction/prune` 原地裁剪不再回溯抓取旧检查点摘要或显示虚假 `items=1`；`persistInterimAcpBinding()` 同步保留 `lastSurfaceChars` 与 `lastCompactionKey`。
+- **修复(provider,host,acp)：在同回合插话（`next-step` steer）时保留本回合前面未答完的用户消息。** 当同一回合仍在执行工具步骤期间用户追加插话（`binding.interrupted !== true` 且中间没有完成的非 `tool-call` 助手回复），`acquireSessionOwnership()` 会先通过 `ActiveRunTracker.supersede()` 标记旧进程已被替代而不写入 `interrupted: true`，注入 `MID_TURN_STEER_NOTICE` 替代要求放弃旧任务的 `INTERRUPTION_NOTICE`，并由 `buildChatPromptText()` 将本回合所有未解决的用户消息一并送达模型；新建 ACP 会话首帧落盘临时绑定时按初始 `input.messages` 初始化水位而非 `0`，避免插话把前序轮次重新打成 `foreign` 摘要并用 `[CURRENT REQUEST — answer this and only this]` 屏蔽前问。手动点 Stop 或整段换任务仍保留原有 `INTERRUPTION_NOTICE` 隔离。
+
+## 0.6.171 (2026-12-15)
+
+### English
+
+- **Fix(acp,host): harden session/PTC serializers, identity gate and process lifecycle.** Aborting a queued session claim or `run_code` waiter no longer removes the queue head while the active holder is still running, so per-session `session/resume` and per-runtime PTC calls stay mutually exclusive. The ACP identity gate re-reads the process log on every session and the shared probe no longer latches a verdict after an aborted/inconclusive probe. `AcpProcess.close()` now keeps the child until its close event (a late request fails instead of respawning a child the old close handler would wipe) and spawn errors emit `exit` only once.
+- **Fix(background): make long one-shot schedule timers safe and bound watcher state.** Delays above the 32-bit `setTimeout` ceiling are re-armed in chunks until the real deadline, `DurationSeconds` is clamped to 366 days, and per-session dedup collections plus idle session bookkeeping are bounded. TTL documentation now distinguishes task/ACP watches from one-shot schedule timers.
+- **Fix(client): keep streaming, decision cards, composer retries and lightbox lifecycle consistent.** The shared MutationObserver observes `characterData` (text-node streaming updates trigger the debounced scanners), inline `[1]…` conversion skips React-owned paragraphs so reconciliation is never corrupted, failed auto-submit rolls back its own composer payload, orphan legacy decision cards are removed when their list disappears or becomes an ask-list, and the lightbox acquires overlay suspension and closes on plugin dispose.
+- **Fix(translation,quota,credentials): align failure handling with the pool policy.** The warm translation worker skips `gemini_api_key` mode and returns `null` without an eligible OAuth account so the adapter waterfall can use credits/keys; model-scoped 429s cool only that model, validation-required and authoritative OAuth failures quarantine immediately. Cached OpenAI quota rows are cleared only by complete/authoritative CLI or REST snapshots, and transient primary-identity verification failures surface as retryable network errors instead of marking healthy accounts `authRequired`.
+- **Fix(client,host): normalize Windows hybrid `</D:/...>` Markdown links and images (issue #369).** The streaming normalizer now strips leading slashes before Windows drive letters for both `[label](...)` and `![alt](...)`, preserving CommonMark angle brackets and spaces. Client path normalization also drops leading slashes before drives without requiring `file://`, and failed-image alt spans accept angle-bracketed destinations and DSH 0.3's localized `<failed label> · <alt>` fallback text so local preview cards recover on Windows.
+- **Perf(media): non-blocking FFmpeg/VideoToolbox discovery and safer transcode fallback (PR #342, thanks @bslab-cn).** Media compatibility discovery no longer blocks the host event loop: binary/VideoToolbox probes are async, shared via cached promises with a generation guard, and fall back to line-anchored `ffmpeg -i` parsing when `ffprobe` is missing. macOS tries `h264_videotoolbox` first, then retries `libx264` with a distinct temp path and one shared deadline budget; timed-out children escalate `SIGTERM` → `SIGKILL` and settle only after exit, with exception-safe temp cleanup. Windows WinGet scan errors fall back to `C:\ffmpeg\bin`, and POSIX-only timeout tests are portable.
+- **Docs/spec:** register `/agy quota-poll`, fix documented `/agy config …` command spellings, and align `translateEffort` default, model lineup, startup probe, wakeup/TTL and scoped-process-cap wording with the implementation; README no longer advertises DSH PTC `run_code` bridging.
+- **Fix(client): harden streamed ask-lists, decision chips and question-card submission (PR #339, thanks @dawangjiaowolaixunshan-dot).** Scans are scoped to conversation Markdown, mixed lists no longer trigger infinite refreshes, multi-select hints stop at question boundaries, removed/degraded options reconcile selection state, and collapsed lists tear down stale bars/listeners. Composer submission now requires observable send evidence instead of treating disabled/disconnected inputs as success. Question cards prune stale streamed/cache selections, preserve textless inline content, and keep timers/listeners bounded. Tests and `.spec/client-scanner.md` are updated.
+
+### 中文
+
+- **修复(acp,host)：加固会话/PTC 序列化、身份门与进程生命周期。** 排队中的 session claim 或 `run_code` 等待者取消时不再删除仍被当前持有者使用的队列头，保证同一 ACP 会话的 `session/resume` 与同一 PTC runtime 的调用互斥。ACP 身份门每次都会重读进程日志，共享探针不会在取消或无法取证的探测后永久放行。`AcpProcess.close()` 保留子进程直到 close 事件（迟到请求直接失败而非重生一个随后会被旧 close 回调清空的新子进程），spawn 错误只发出一次 `exit`。
+- **修复(background)：让超长一次性 schedule 定时器安全并约束 watcher 状态。** 超过 32 位 `setTimeout` 上限的延迟分段重排到真实截止时间，`DurationSeconds` 上限 366 天，每会话去重集合与空闲会话簿记均有上界；TTL 文档区分任务/ACP 观察与一次性 schedule 定时器。
+- **修复(client)：保持流式扫描、决策卡片、composer 重试与 Lightbox 生命周期一致。** 共享 MutationObserver 观察 `characterData`（文本节点流式更新也会触发去抖扫描），行内 `[1]…` 转换跳过 React 拥有的段落避免破坏 reconciliation，自动提交失败会回滚自己写入的 composer 内容，legacy 决策卡片在列表消失或转为 ask-list 后被清理，Lightbox 打开时挂起扫描器并在插件卸载时立即关闭。
+- **修复(translation,quota,credentials)：让失败处理与号池策略一致。** 常驻翻译 worker 在 `gemini_api_key` 模式跳过，无可用 OAuth 账号时返回 `null` 交给 adapter 的 credits/key 瀑布流；模型级 429 只冷却该模型，validation-required 与权威 OAuth 失败立即隔离。缓存的 OpenAI 配额行只被完整且权威的 CLI/REST 快照清除；主账号身份在线核验的瞬时网络失败抛可重试网络错误，不再把健康账号标成 `authRequired`。
+- **修复(client,host)：规范化 Windows 混合写法 `</D:/...>` 的 Markdown 链接与图片（issue #369）。** 流式归一化现在会同时处理 `[label](...)` 与 `![alt](...)`，去掉盘符前的冗余斜杠并保留 CommonMark 尖括号与其中空格；客户端路径归一化无需 `file://` 也会去掉盘符前导斜杠；图片失败回退占位符支持尖括号目标路径与 DSH 0.3 的本地化「`<失败标签> · <alt>`」文本，恢复 Windows 本地预览卡片。
+- **性能(media)：非阻塞的 FFmpeg/VideoToolbox 探测与更安全的转码回退（PR #342，感谢 @bslab-cn）。** 媒体兼容探测不再阻塞宿主事件循环：二进制与 VideoToolbox 探测改为异步，共享 Promise 缓存并带代数失效保护，缺少 `ffprobe` 时回退到行锚定的 `ffmpeg -i` 解析。macOS 优先 `h264_videotoolbox`，失败时使用独立临时路径与共享总超时预算回退 `libx264`；超时子进程 `SIGTERM` → `SIGKILL` 升级并在退出后收尾，临时文件异常安全清理。Windows WinGet 扫描失败回退 `C:\ffmpeg\bin`，POSIX 专用超时测试可在各平台运行。
+- **文档/规格：** 注册 `/agy quota-poll`，修正文档中 `/agy config …` 命令写法，并同步 `translateEffort` 默认值、模型阵容、启动探测、wakeup/TTL 与 scoped 进程上限等说明；README 不再宣传 DSH PTC `run_code` 桥接。
+- **修复(client)：加固流式 ask-list、decision chips 与问题卡片提交（PR #339，感谢 @dawangjiaowolaixunshan-dot）。** 扫描严格限制在对话 Markdown 容器；混合列表不再无限刷新；多选提示在题目边界停止；删除或降级的选项会同步选择状态；列表坍塌会清理旧操作栏与监听器。composer 提交现在要求可观察的发送证据，不再把 disabled/disconnected 当作成功。问题卡片会裁剪流式/缓存中的陈旧选择，保留无文本行内内容，并约束定时器与监听器数量。测试与 `.spec/client-scanner.md` 已同步更新。
+
+## 0.6.170 (2026-12-15)
+
+### English
+
+- **Fix(host): preserve valid workspace paths and fail closed on invalid one-shot cwd values (PR #340, thanks @dawangjiaowolaixunshan-dot).** Explicit `cwd` / configured `workspaceRoot` values are validated as directories before file inlining or spawning. Exact existing paths, including legitimate trailing-space directories on POSIX, are preserved; trimmed fallbacks are attempted only on `ENOENT` / `ENOTDIR`. Missing, regular-file or inaccessible explicit paths no longer silently inherit the DSH host cwd. Slash/BTW resolution falls through stale configured roots to a valid session cwd, and validated directories are physically canonicalized with native `realpath` so spawn cwd and `inlineFiles()` confinement agree on symlink + `..` paths.
+- **Test:** make the cwd regression suite portable on Windows: directory junctions cover symlink escape without requiring Developer Mode, the POSIX-only junction + `..` case is skipped explicitly, and the spawn integration uses a normal Windows directory because CreateProcess rejects trailing-space cwd values.
+
+### 中文
+
+- **修复(宿主)：保留有效工作区路径，并对无效的一次性 cwd 失败关闭（PR #340，感谢 @dawangjiaowolaixunshan-dot）。** 显式 `cwd` / 配置的 `workspaceRoot` 会在文件内联或启动子进程前验证为目录。POSIX 上合法的尾随空格目录保持原样，仅在 `ENOENT` / `ENOTDIR` 时尝试去空格回退。缺失、普通文件或不可访问的显式路径不再静默继承 DSH 宿主 cwd。斜杠命令与 BTW 解析会从过期配置根回退到有效会话 cwd；验证后的目录通过原生 `realpath` 物理规范化，确保 spawn cwd 与 `inlineFiles()` 在 symlink + `..` 路径上的 confinement 一致。
+- **测试：** cwd 回归套件适配 Windows：用目录 junction 覆盖符号链接逃逸且无需 Developer Mode，POSIX 专用的 junction + `..` 用例显式跳过；spawn 集成在 Windows 上使用普通目录，因为 CreateProcess 拒绝尾随空格 cwd。
+
+## 0.6.169 (2026-12-14)
+
+### English
+
+- **Feat(wakeup): enable `backgroundWakeup` by default for consistent cross-turn delivery.** Scheduled timers, detached background tasks, subagents, and persistent ACP updates now wake idle DSH sessions out of the box (still configurable via Settings, `/agy wakeup off`, or `DSH_AGY_BACKGROUND_WAKEUP=0`).
+- **Fix(background,acp): recognize ACP `"Run schedule"` tool calls and preserve long one-shot timers.** Unified `isScheduleToolName()` across ACP turn release, background extraction, watchdog, mirror presenters, and toolview cards so `"Run schedule"` is handled identically to `schedule`; removed the `Math.min(delayMs, ttlMs)` truncation in `BackgroundWakeWatcher` and kept `st.schedules` alive across `pollAll()` sweeps so timers longer than `backgroundWakeupTtlMinutes` fire at their full delay.
+- **Fix(background,host): prevent non-human continuations from clearing timers and retry transient `resolveAgent` errors.** Added `isRealHumanTurnStart()` in `prompt-identity.ts` so tool-result continuations and synthetic harness messages no longer trigger `onHumanTurn` to wipe pending timers/watches; added a bounded 250 ms retry when `sessionController.resolveAgent` throws transiently and logged dropped notices if an agent remains unavailable.
+
+### 中文
+
+- **新增(wakeup)：默认开启 `backgroundWakeup` 跨回合后台自动唤醒。** 定时任务到期、后台命令、子代理完成及 ACP 常驻推送默认即可自动唤醒空闲的 DSH 会话（仍可通过设置页、`/agy wakeup off` 或 `DSH_AGY_BACKGROUND_WAKEUP=0` 关闭）。
+- **修复(background,acp)：统一识别 ACP 的 `"Run schedule"` 标题并保留长一次性定时器完整延时。** 抽出共享 `isScheduleToolName()` 覆盖 ACP 回合释放、信号提取、看门狗、工具卡镜像与前端视图，使 `"Run schedule"` 与 `schedule` 行为一致；移除 `BackgroundWakeWatcher` 中 `Math.min(delayMs, ttlMs)` 截断并在 `pollAll()` 保活未到期 `st.schedules`，确保超过 `backgroundWakeupTtlMinutes` 的定时不会提前误触发。
+- **修复(background,host)：避免非人类续跑消息误清定时器，并为 `resolveAgent` 增加瞬时异常重试。** 新增 `isRealHumanTurnStart()` 排除工具结果续跑与宿主合成消息对 `onHumanTurn` 的误触发；在 `sessionController.resolveAgent` 瞬时抛错时自动 250 ms 重试一次，并在会话仍不可用导致丢弃待发通知时记录日志。
+
+## 0.6.168 (2026-12-14)
+
+### English
+
+- **Fix(MCP): bound `read_image` attachment reads end to end.** The bridge now skips known-oversized refs before I/O, caps candidate attachment reads at 16, and never retains rejected buffers in the per-call cache. The disk fallback uses asynchronous `stat`/`readFile` with a 20 MiB cap instead of blocking the host with `readFileSync`.
+- **Fix(client): cap lightbox clipboard rasterization at 32 megapixels.** Large decoded images no longer allocate unbounded canvases; PNGs fall back to raw fetch pass-through, while unsupported oversized conversions fail explicitly.
+- **Fix(client): `enhanceMediaLinks=false` now disables already-bound image/video/file/audio handlers.** Existing enhanced links honor the live opt-out instead of continuing to intercept clicks until reload.
+- **Docs:** align the MCP configuration guide with DSH 0.3 PTC behavior: raw `run_code` is intentionally hidden and rejected; use the native preset for individual DSH tools.
+- **Test:** isolate the low-quota image CLI test from the developer's real `DSH_HOME`.
+
+### 中文
+
+- **修复(MCP)：端到端限制 `read_image` 附件读取。** 桥接现在在 I/O 前跳过已知超限引用，将候选附件读取限制为 16 次，并确保被拒绝的缓冲区不留在单次调用缓存中。磁盘回退改用异步 `stat`/`readFile` 并设 20 MiB 上限，不再用 `readFileSync` 阻塞宿主。
+- **修复(客户端)：灯箱剪贴板栅格化限制为 32 兆像素。** 大图不再分配无界 canvas；PNG 回退到原始 fetch 透传，无法转换的超限格式明确报错。
+- **修复(客户端)：`enhanceMediaLinks=false` 同时禁用已绑定的图片/视频/文件/音频处理器。** 已增强链接实时遵守关闭开关，不再持续拦截点击直到刷新。
+- **文档：** 统一 MCP 配置指南与 DSH 0.3 PTC 行为：原始 `run_code` 被有意隐藏并拒绝；需要 AGY 单独调用 DSH 工具时使用 native preset。
+- **测试：** 将低额度图片 CLI 测试与开发者真实 `DSH_HOME` 隔离。
+
+## 0.6.167 (2026-12-14)
+
+### English
+
+- **Fix(MCP): forward DSH 0.3 `read_image` attachment content to the model (issue #362).** DSH 0.3 returns image blocks as attachment references (`{ type:'image', attachment:{ attachmentId, mediaType, … } }`) rather than inline base64. The reverse bridge now resolves those references through the host attachment reader, converts them to native MCP `image` blocks, and preserves the accompanying text metadata. Direct content and `additionalContexts` are supported, legacy inline images still pass through, and forwarding is bounded to 8 images / 20 MiB per call with fail-closed text fallback when an image cannot be read.
+
+### 中文
+
+- **修复(MCP)：把 DSH 0.3 `read_image` 的附件图像内容传给模型（issue #362）。** DSH 0.3 的图片块使用附件引用（`{ type:'image', attachment:{ attachmentId, mediaType, … } }`），不再是内联 base64。反向桥现在通过宿主附件读取器解析引用，转换为原生 MCP `image` 块，并保留随附的文本元数据。支持直接 `content` 与 `additionalContexts`，旧版内联图片保持兼容；每次调用最多转发 8 张图片 / 20 MiB，读取失败时失败关闭为文本。
+
+## 0.6.166 (2026-12-13)
+
+### English
+
+- **Perf(startup): cache agy versions and keep quota/catalog readiness independent of the boot probe (issue #358).** The startup version/catalog probe now runs asynchronously without the fixed 4-second delay, and the quota poller no longer waits for it before the first refresh. Successful `agy --version` results are cached in `<stateDir>/agy-version-cache.json` keyed by binary path, mtime and size, so unchanged binaries skip the cold spawn; changed binaries re-probe normally. New `bootProbeEnabled` / `DSH_AGY_BOOT_PROBE_ENABLED` (default `true`) can disable startup preheating entirely while preserving on-demand version resolution.
+
+### 中文
+
+- **优化(startup)：缓存 agy 版本，并让配额/目录就绪不再等待启动探测（issue #358）。** 启动版本/目录探测现在异步执行，不再固定延迟 4 秒；配额轮询器也不再等待它完成才进行首次刷新。成功的 `agy --version` 结果会按二进制路径、mtime 与大小写入 `<stateDir>/agy-version-cache.json`，二进制未变时跳过冷启动 spawn，变化后正常重新探测。新增 `bootProbeEnabled` / `DSH_AGY_BOOT_PROBE_ENABLED`（默认 `true`），可完全关闭启动预热，同时保留按需版本解析。
+
+## 0.6.165 (2026-12-13)
+
+### English
+
+- **Fix(client): align the Antigravity Settings navigation label with sibling rows (issue #357).** The host's fallback gear was hidden, but its zero-width `navIcon` flex item remained in layout and consumed a second 8px gap beside the injected `::before` logo. The emptied icon slot is now removed from layout, so the logo-to-label spacing matches Skills, Models, Usage and other Settings rows.
+
+### 中文
+
+- **修复(client)：让设置导航中的 Antigravity 文字与其它行对齐（issue #357）。** 宿主兜底齿轮虽然被隐藏，但零宽 `navIcon` flex 子项仍留在布局中，在注入的 `::before` logo 旁边多占了一个 8px 间距。现在已隐藏的图标容器会移出布局，logo 与文字的间距和技能、模型、费用等设置行一致。
+
+## 0.6.164 (2026-12-13)
+
+### English
+
+- **Perf(client): make lightbox image copying reliable with a decoded-canvas fast path (PR #341, thanks @dawangjiaowolaixunshan-dot).** When a same-origin `<img>` is already available, the clipboard path now awaits `img.decode()` before rasterizing, avoiding blank PNGs from pending or undecodable images. Decode/canvas/taint failures fall back to `fetch`, while clipboard permission/focus/write failures propagate directly without a redundant fetch or second write. The fast path intentionally re-encodes pixels as PNG and drops ancillary metadata; the fetch fallback still passes raw PNG payloads through untouched.
+
+### 中文
+
+- **优化(client)：用已解码 canvas 快速路径提升灯箱图片复制的可靠性（PR #341，感谢 @dawangjiaowolaixunshan-dot）。** 当已有同源 `<img>` 时，复制路径会先等待 `img.decode()` 再栅格化，避免图片尚未解码或解码失败时写入空白 PNG。解码、canvas 或跨源污染失败会回退到 `fetch`；剪贴板权限、焦点或写入失败则直接返回，不再触发多余请求或第二次写入。快速路径会有意将像素重新编码为 PNG 并丢弃附属元数据；fetch 回退仍保持原始 PNG 字节不变。
+
+## 0.6.163 (2026-12-13)
+
+### English
+
+- **Feat(MCP): add `mcpEagerTools` pins and expose the eager/lazy/pruned tool split (issues #353, #354).** `mcpEagerTools` / `DSH_AGY_MCP_EAGER_TOOLS` accepts a comma-separated list of extra tools to request eager on AGY 1.5.26+ and protect from legacy size pruning. Pins remain bounded by the existing 1,500-token / 5,400-byte eager caps, are prioritized after mode entry points, and are logged if they do not fit. Empty pins preserve current behavior. The bridge now logs eager, lazy and pruned names (capped at 40 per category) only when the split changes, names tools in the legacy degraded branch, and exposes the full latest split through `/status.mcpToolReport`. Reporting does not change the model-facing catalog.
+
+### 中文
+
+- **新增(MCP)：支持 `mcpEagerTools` 预加载固定列表，并公开 eager/lazy/pruned 工具分布（issue #353、#354）。** `mcpEagerTools` / `DSH_AGY_MCP_EAGER_TOOLS` 接受逗号分隔的工具名，在 AGY 1.5.26+ 请求额外预加载，并在旧版溢出保护中避免被按大小裁剪。固定列表仍受 1,500 token / 5,400 字节上限约束，优先级仅次于模式入口；无法放入时会记录日志。空列表保持现有行为。桥接现在仅在工具分布变化时记录 eager、lazy、pruned 名称（每类最多 40 个），旧版降级分支也会列出被裁剪工具，并通过 `/status.mcpToolReport` 暴露完整最新分布。报告本身不改变模型看到的工具目录。
+
+## 0.6.162 (2026-12-12)
+
+### English
+
+- **Feat(quota): add a per-pool `lowQuotaCooldown` opt-out for proactive low-quota rotation (issue #349, PR #350, thanks @Joey0609).** The new setting defaults to `true`, preserving the existing 5h ≤ 10% / weekly ≤ 5% pre-cooldown behavior. When disabled, accounts are no longer excluded or rotated early for low cached quota; real family/model 429 cooldowns remain authoritative. Policy is instance-scoped through `AccountPoolManager` getters and explicit parameters across host routing, waterfall selection, countdowns, quota refresh, warmup, session views, the `dsh-agy-image` CLI, and UI status. Supports `DSH_AGY_LOW_QUOTA_COOLDOWN`, `/plugins/agy-link/config`, and the Scheduling & Warmup panel.
+
+### 中文
+
+- **新增(quota)：按账号池实例配置 `lowQuotaCooldown`，可关闭低额度主动轮换（issue #349、PR #350，感谢 @Joey0609）。** 新配置默认 `true`，保持现有 5h ≤ 10% / 周 ≤ 5% 预冷却行为。关闭后不再因缓存配额过低提前排除或切号；真实族级/模型级 429 冷却仍然优先。策略通过 `AccountPoolManager` getter 与显式参数隔离到各实例，并覆盖宿主路由、瀑布流选号、倒计时、配额刷新、预热、会话视图、`dsh-agy-image` CLI 与 UI 状态。支持 `DSH_AGY_LOW_QUOTA_COOLDOWN`、`/plugins/agy-link/config` 与「调度与预热」面板。
+
+## 0.6.161 (2026-12-12)
+
+### English
+
+- **Fix(MCP): support DSH 0.3 root registries while keeping PTC and recursive-tool boundaries fail-closed (PR #347, thanks @ZhangjiaxinGZS).** DSH 0.3 exposes root tools through `getAll(agent)` instead of `ToolsService.schemas`. Discovery and dispatch now intersect live root definitions with the exact step declarations, honor `toolStep.declares()` identity on replacement, preserve active handoffs, and recheck the request's original scope/allowlist ceiling at dispatch, retry and deferred activation. Raw `run_code` is omitted and rejected whenever `toolStep` or a root registry is present, preventing nested SDK calls from bypassing the `agy_ask` / `agy_tool` / `agy_image` denylist; DSH 0.2.2 retains its filtered `toolSet` path. Prompt routing uses the same projected catalog, and an offline DSH 0.3 native/PTC integration probe is included.
+
+### 中文
+
+- **修复(MCP)：支持 DSH 0.3 根工具注册表，同时让 PTC 与递归工具边界保持失败关闭（PR #347，感谢 @ZhangjiaxinGZS）。** DSH 0.3 通过 `getAll(agent)` 暴露根工具，不再使用 `ToolsService.schemas`。现在发现与执行会把实时根定义与当前步骤声明求交，在替换时依据 `toolStep.declares()` 校验声明身份，保留活跃接管，并在执行、重试与延迟激活时重新检查请求最初的 scope/allowlist 上限。只要存在 `toolStep` 或根注册表，就会隐藏并拒绝原始 `run_code`，防止嵌套 SDK 调用绕过 `agy_ask` / `agy_tool` / `agy_image` 黑名单；DSH 0.2.2 继续使用过滤后的 `toolSet` 路径。提示路由使用同一投影目录，并新增离线 DSH 0.3 native/PTC 集成探针。
+
+## 0.6.160 (2026-12-12)
+
+### English
+
+- **Fix(acp): normalize the extra leading slash on Windows drive paths before tier-probe `session/resume` (PR #346, thanks @xiaobaifly7).** `session/list` can return a cwd such as `/D:/a/b`; passing that to Windows `session/resume` can make the drive colon look like an NTFS alternate data stream. The probe now removes exactly one leading slash only for `win32` paths matching `/^\/[A-Za-z]:[\\/]/`. UNC paths, drive-relative paths, POSIX paths, malformed forms, and all non-Windows input are unchanged; the temporary-directory fallback and `session/new` path are untouched.
+
+### 中文
+
+- **修复(acp)：Windows 盘符路径在 tier 探针 `session/resume` 前去掉多余前导斜杠（PR #346，感谢 @xiaobaifly7）。** `session/list` 可能返回 `/D:/a/b` 这样的 cwd；直接传给 Windows `session/resume` 时，盘符冒号可能被当作 NTFS 备用数据流。现在仅在 `win32` 且路径匹配 `/^\/[A-Za-z]:[\\/]/` 时去掉一个前导斜杠。UNC、驱动器相对路径、POSIX 路径、异常格式以及所有非 Windows 输入保持不变；临时目录回退与 `session/new` 路径不受影响。
+
+## 0.6.159 (2026-12-12)
+
+### English
+
+- **Fix(media): honor `addDirs` in media/open confinement and add a media-link interception opt-out (issue #344).** Local image/video/audio links outside the session cwd previously opened the agy-link lightbox and then failed with HTTP 403, even when the directory was explicitly granted through `addDirs`; DSH's native sidebar could open the same file. `collectWorkspaceRoots()` now includes `config.addDirs` while retaining all realpath, sensitive-file and cross-origin guards. The new `enhanceMediaLinks` setting (default `true`, env `DSH_AGY_ENHANCE_MEDIA_LINKS`) lets users disable link interception and delegate clicks to DSH's native file/sidebar handlers.
+
+### 中文
+
+- **修复(media)：媒体/打开路由的目录白名单包含 `addDirs`，并新增媒体链接拦截开关（issue #344）。** 会话 cwd 之外的本地图片/视频/音频链接过去会打开 agy-link 灯箱后返回 HTTP 403，即使目录已通过 `addDirs` 显式授权；同一文件在 DSH 原生侧栏却能打开。现在 `collectWorkspaceRoots()` 包含 `config.addDirs`，同时保留 realpath、敏感文件与跨源防护。新增 `enhanceMediaLinks` 配置（默认 `true`，环境变量 `DSH_AGY_ENHANCE_MEDIA_LINKS`），关闭后不拦截本地媒体链接，交给 DSH 原生文件/侧栏处理。
+
+## 0.6.158 (2026-12-11)
+
+### English
+
+- **Fix(MCP): keep tools discoverable across AGY versions and DSH modes (PR #336, thanks @ZhangjiaxinGZS and @hssqz).** AGY 1.5.26+ preloads mode entry points and compact core tools by default, within a 1,500-token budget and a 5,400-byte UTF-8 cap. The remaining tools stay discoverable through AGY's native lazy loading. Older and unknown versions retain the 18,000-token toolbox ceiling.
+- **Fix(MCP): isolate tool catalogs across ACP sessions.** Per-session server keys and route-scoped change notifications keep sessions independent. The bridge bounds route history and applies the same waiter limit to routed and empty-route requests.
+- **Fix(test): normalize Windows path separators in the upstream-refusal single-home guard.** The guard compared `path.join()` output against a forward-slash allowlist, so the canonical `src/common/upstream-refusal.ts` file was reported as an offender on Windows. Relative paths are now normalized before comparison.
+- **Fix(test): retry Windows temporary-directory cleanup in the compaction resilience suite.** The fake agy child can briefly retain its working directory after the stream settles; cleanup now uses asynchronous `fs.promises.rm()` retries so pending close callbacks can run instead of blocking the event loop with `rmSync()`.
+
+### 中文
+
+- **修复(MCP)：在不同 AGY 版本和 DSH 模式下保持工具可发现（PR #336，感谢 @ZhangjiaxinGZS 与 @hssqz）。** AGY 1.5.26 及以上版本默认预加载模式入口和精简的核心工具，遵守 1,500 token 预算和 5,400 字节的 UTF-8 上限。其余工具仍可通过 AGY 原生延迟加载发现。旧版和未知版本继续使用 18,000 token 工具集上限。
+- **修复(MCP)：隔离不同 ACP 会话的工具目录。** 每个会话使用独立的服务器键，工具变更按路由通知。桥接限制路由历史大小，并为有路由和空路由请求设置相同的等待上限。
+- **修复(测试)：统一 upstream-refusal 单一定义守卫的 Windows 路径分隔符。** 守卫此前直接比较 `path.join()` 结果与正斜杠白名单，导致 Windows 上把规范的 `src/common/upstream-refusal.ts` 本身误报为违规；现在比较前先归一化相对路径。
+- **修复(测试)：压缩韧性测试在 Windows 上异步重试临时目录清理。** fake agy 子进程在流结束后可能短暂占用工作目录；清理改用 `fs.promises.rm()` 异步重试，让待执行的关闭回调有机会运行，不再被 `rmSync()` 同步阻塞，避免偶发 `EPERM`。
+
+## 0.6.157 (2026-12-11)
+
+### English
+
+- **Fix(keychain, macOS): quarantine legacy isolated `login.keychain-db` files when `macFileAuthOnly` is active (issue #333).** Enabling `macFileAuthOnly` previously skipped `purgeStaleIsolatedKeychain()`, leaving old isolated keychains behind so subsequent macOS `security` calls could still trigger `SecurityAgent` password prompts. `boot-hygiene.ts` now invokes `quarantineIsolatedKeychain()` for non-`systemHome` accounts on macOS when `macFileAuthOnly` is enabled, rejecting symlinks (`lstatSync` / `realpathSync`), preserving `antigravity-oauth-token`, keeping the two newest quarantine backups, and never invoking `security`.
+- **Fix(warmup, models): align warmup billing-suspension handling and fix multi-entry placeholder name upgrades.** `describeWarmupError()` now reuses `looksLikeTosViolation()` so billing-disabled 403 responses are no longer misclassified as terminal `TOS_VIOLATION` bans, and `ModelCatalog.displaySources()` returns a reusable array instead of a single-pass iterator so multi-entry placeholder upgrades do not exhaust after the first entry.
+- **Refactor(arch, gates): tighten layer/budget ratchets and decompose hot modules.** Added monotonic architecture, file/function budget, and test-hygiene ratchet gates (`check-architecture.mjs`, `check-budgets.mjs`, `check-hygiene.mjs`); unified upstream refusal detection in `src/common/upstream-refusal.ts` and HTTP single-flight deduplication in `src/common/in-flight.ts`; extracted pure catalog-merge logic into `src/domain/models/catalog-merge.ts` and pure helpers (`semaphore.ts`, `session-binding.ts`, `mirror-call-id.ts`, `media-types.ts`, `oauth-constants.ts`) into `src/common/`; decomposed `AttemptDeps`/`AttemptInput`/`QuotaRefreshDeps` into role interfaces and split large orchestrators (`refresh.ts`, `adapter.ts`, `services.ts`, `index.ts`, `service-helpers.ts`) plus >1200-line / `homedir()`-dependent test suites.
+
+### 中文
+
+- **修复(keychain / macOS)：启用 `macFileAuthOnly` 时隔离重命名遗留的 `login.keychain-db`（issue #333）。** 开启 `macFileAuthOnly` 后此前会直接跳过 `purgeStaleIsolatedKeychain()`，导致旧隔离账号目录残留的钥匙串文件仍可能触发 macOS `SecurityAgent` 密码弹窗。现在 `boot-hygiene.ts` 在 macOS 且启用 `macFileAuthOnly` 时对非 `systemHome` 账号执行 `quarantineIsolatedKeychain()`：校验路径不跟随符号链接（`lstatSync` / `realpathSync`）、保留 `antigravity-oauth-token` 磁盘凭据、只重命名为带时间戳的隔离备份（保留最近 2 份）且全程不调用 `security`。
+- **修复(warmup / models)：对齐预热账单暂停判定并修复多条目模型占位名升级。** `describeWarmupError()` 改用共享的 `looksLikeTosViolation()`，不再把账单暂停误判为终态 `TOS_VIOLATION` 封禁；`ModelCatalog.displaySources()` 改返回可复用数组而非一次性迭代器，避免多条目占位名修复在首轮后失效。
+- **重构(arch / gates)：收紧架构与体量门禁并拆解核心编排模块。** 引入只降不升的架构分层、文件/函数体量及测试卫生棘轮门禁；统一上游拒绝判定（`src/common/upstream-refusal.ts`）与池 HTTP 单飞去重（`src/common/in-flight.ts`）；抽离纯目录合并逻辑（`src/domain/models/catalog-merge.ts`）及 `common/` 纯工具；将 `AttemptDeps`/`AttemptInput`/`QuotaRefreshDeps` 拆分为角色接口，并拆解 `refresh.ts`、`adapter.ts`、`services.ts`、`index.ts`、`service-helpers.ts` 及超长 / 直连 `os.homedir()` 的测试集。
+
+## 0.6.156 (2026-12-11)
+
+### English
+
+- **Fix(auth, quota, client): bind target account email to Google verification links, refresh stale `plt` URLs, and preserve full URLs.** Google's `VALIDATION_REQUIRED` challenge URL ends with an empty `&authuser`, causing multi-account browsers to route verification clicks to the primary Google account; `provider/failure.ts` also misclassified `agy`'s eligibility-flavored `VALIDATION_REQUIRED` stderr as `Err.ELIGIBILITY` and chopped long URLs at 300 chars; `refresh.ts` stopped updating `account.authError` once `VALIDATION_REQUIRED` was set while `AccountsPanel` preferred stale `authError` over `quotaUnavailable.actionUrl`; and the CLI-first `/usage` path did not pass `force` to lift `VALIDATION_REQUIRED` after recovery. Added shared `src/common/action-url.ts` (`extractHttpsActionUrlFromText`, `bindVerificationAccountHint`, `resolveAccountVerificationUrl`) to prioritize `validation_url`/`appeal_url`/`accounts.google.com` over `support.google.com`, bind empty `authuser` to `acc.email`, prefer fresh `quotaUnavailable.actionUrl` in `AccountsPanel`, add a one-click copy link button in `QuotaPanel`, sync fresh `plt` URLs into `account.authError`, lift `VALIDATION_REQUIRED` symmetrically on authoritative CLI `/usage` success, and preserve full verification/appeal URLs in `provider/failure.ts`.
+
+### 中文
+
+- **修复(auth / quota / client)：验证链接自动绑定目标账号邮箱、同步刷新过期 `plt` 挑战链接并保留完整 URL。** Google 下发的 `VALIDATION_REQUIRED` 链接末尾带有空 `&authuser`，导致多账号浏览器点开后默认跳转到主账号；`provider/failure.ts` 此前还会把 `agy` 带 `Eligibility check failed` 前缀的 `VALIDATION_REQUIRED` 报错误判为 `Err.ELIGIBILITY` 并按 300 字符截断 URL；`refresh.ts` 在首次标记 `VALIDATION_REQUIRED` 后不再更新 `account.authError`，而 `AccountsPanel` 又优先读取旧 `authError` 遮蔽了最新的 `quotaUnavailable.actionUrl`；同时 CLI-first `/usage` 路径验证恢复后未传 `force` 清标。新增共享模块 `src/common/action-url.ts`，统一优先提取 `validation_url`/`appeal_url`/`accounts.google.com`（不误抓 `support.google.com`），将空 `authuser` 自动绑定为 `acc.email`，卡片徽标改用最新的 `quotaUnavailable.actionUrl` 并在配额提示条增加「复制链接」按钮，配额同步时同步刷新 `account.authError` 中的 `plt` 链接，CLI 权威配额恢复对称清标，并在 `provider/failure.ts` 中调整判断顺序并保留完整链接。
+
 ## 0.6.155 (2026-12-10)
 
 ### English

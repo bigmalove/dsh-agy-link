@@ -18,6 +18,7 @@ import {
   type WatchedTaskLog,
 } from './brain-poll.ts'
 import { AGY_LINK_NOTICE_KIND, agyLinkNoticeSource } from '../../common/agy-link-source.ts'
+import { armChunkedTimer } from './schedule-timer.ts'
 import {
   buildWakeupMessageText,
   extractAttemptBackgroundSignals,
@@ -25,10 +26,11 @@ import {
   type WakeNoticeItem,
 } from './schedule-parse.ts'
 import {
-  createWatchState,
   hasStandingBackgroundWork,
   isWatchStateIdle,
   recordStandingSignals,
+  getOrCreateWatchState,
+  pruneWatchState,
   resetWatchState,
   type SessionWatchState,
 } from './watch-state.ts'
@@ -134,12 +136,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
   }
 
   private getOrCreateSession(sessionKey: string): SessionWatchState {
-    let st = this.sessions.get(sessionKey)
-    if (!st) {
-      st = createWatchState(sessionKey)
-      this.sessions.set(sessionKey, st)
-    }
-    return st
+    return getOrCreateWatchState(this.sessions, sessionKey)
   }
 
   /** Reuse an existing state object (tests and later slices keep the same record). */
@@ -261,7 +258,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     const turnGen = st.generation
     const scheduleReleased = info.scheduleReleased === true
     for (const s of signals.schedules) {
-      this.armScheduleTimer(st, turnGen, s.stepKey, Math.min(s.delayMs, ttlMs), s.prompt, s.timerCondition, info.transport, scheduleReleased)
+      this.armScheduleTimer(st, turnGen, s.stepKey, s.delayMs, s.prompt, s.timerCondition, info.transport, scheduleReleased)
     }
 
     if (info.transport === 'acp' && info.acpProcess && info.acpSessionId && keepsAcpAlive) {
@@ -349,8 +346,11 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
   ): void {
     const existing = st.schedules.get(key)
     if (existing) clearTimeout(existing.timer)
-    const effectiveDelay = transport === 'acp' && !scheduleReleased ? delayMs + 2_000 : delayMs
-    const timer = setTimeout(() => {
+    const effectiveDelay = Math.max(0, delayMs) + (transport === 'acp' && !scheduleReleased ? 2_000 : 0)
+    const dueAt = Date.now() + effectiveDelay
+    armChunkedTimer(dueAt, (timer) => {
+      st.schedules.set(key, { key, prompt, timerCondition, timer, dueAt })
+    }, () => {
       st.schedules.delete(key)
       if (this.disposed || st.generation !== turnGen) return
       const wakeKey = `sched:${key}:${turnGen}`
@@ -361,9 +361,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
         label: 'Scheduled timer',
         detail: prompt,
       })
-    }, effectiveDelay)
-    timer.unref?.()
-    st.schedules.set(key, { key, prompt, timerCondition, timer })
+    })
   }
 
   private attachAcpWatch(
@@ -400,12 +398,13 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     if (!cfg.enabled || !cfg.backgroundWakeup) return
     const now = Date.now()
     for (const st of Array.from(this.sessions.values())) {
+      pruneWatchState(st)
       if (this.opts.isArchived?.(st.sessionKey)) {
         this.clearSessionWatches(st)
         continue
       }
       if (st.expiresAt > 0 && now > st.expiresAt) {
-        if (hasStandingBackgroundWork(st) || this.opts.hasActiveAcpWork?.(st.sessionKey) === true) {
+        if (st.schedules.size > 0 || hasStandingBackgroundWork(st) || this.opts.hasActiveAcpWork?.(st.sessionKey) === true) {
           st.expiresAt = now + Math.max(1, cfg.backgroundWakeupTtlMinutes) * 60_000
         } else {
           this.clearSessionWatches(st)
@@ -497,6 +496,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
       }
       const agent = await this.opts.resolveAgent(sessionKey).catch(() => null)
       if (!agent || typeof agent.followup !== 'function') {
+        if (st.pendingNotices.length > 0) this.opts.log?.(`[background-wakeup] session=${sessionKey}: agent unavailable, dropped ${st.pendingNotices.length} notice(s)`)
         st.pendingNotices = []
         this.cancelAnnouncementNudge(st)
         return

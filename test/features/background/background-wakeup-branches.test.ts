@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { defaultConfig } from '../../../src/common/types.ts'
@@ -19,12 +19,12 @@ import {
   extractAttemptBackgroundSignals,
   matchesTimerCondition,
 } from '../../../src/features/background/schedule-parse.ts'
-import { createWatchState } from '../../../src/features/background/watch-state.ts'
+import { createWatchState, pruneWatchState } from '../../../src/features/background/watch-state.ts'
 import { BackgroundWakeWatcher } from '../../../src/features/background/watcher.ts'
+import { getAgyDbDir, setAgyDbDir } from '../../../src/runtime/agy/db/paths.ts'
 import { RunRecording } from '../../../src/host/recording.ts'
-import { setAgyDbDir } from '../../../src/runtime/agy/db/paths.ts'
 
-const ORIG_DB_DIR = join(homedir(), '.gemini', 'antigravity-cli', 'conversations')
+const ORIG_DB_DIR = getAgyDbDir()
 
 function withBrain(convId: string, fn: (brain: string) => void | Promise<void>): Promise<void> | void {
   const root = mkdtempSync(join(tmpdir(), 'agy-branch-'))
@@ -286,7 +286,7 @@ describe('background wakeup watcher: lifecycle edges', () => {
 
   test('a disabled watcher ignores notices, settles, and polls', async () => {
     const watcher = new BackgroundWakeWatcher({
-      getConfig: () => defaultConfig(),
+      getConfig: () => ({ ...defaultConfig(), backgroundWakeup: false }),
       coalesceMs: 20,
       resolveAgent: async () => { throw new Error('must not be called') },
     })
@@ -418,6 +418,128 @@ describe('background wakeup watcher: lifecycle edges', () => {
         assert.ok(brain.endsWith('conv-expire'))
       })
       assert.equal(followups.length, 0)
+    } finally {
+      watcher.dispose()
+    }
+  })
+
+  test('one-shot schedule timers longer than backgroundWakeupTtlMinutes are not truncated early', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const followups: string[] = []
+    const watcher = new BackgroundWakeWatcher({
+      getConfig: () => ({ ...defaultConfig(), backgroundWakeup: true, backgroundWakeupTtlMinutes: 1 }),
+      coalesceMs: 10,
+      resolveAgent: async () => ({ status: 'idle', inbox: { nextTurn: [] }, followup: (m) => followups.push(String((m.content[0] as { text?: string })?.text)) }),
+    })
+    try {
+      const rec = new RunRecording()
+      rec.append({ kind: 'step', stepKey: 'long-sched', stepKind: 'tool', state: 'RUNNING', text: '', tool: { name: 'Run schedule', args: { DurationSeconds: 120, Prompt: 'two minutes elapsed' } } })
+      rec.settle(null)
+      watcher.onAttemptSettled({ sessionKey: 'long-1', conversationId: 'conv-long', transport: 'cli', recording: rec, failure: null, superseded: false })
+      assert.equal(watcher.status().pendingTimers, 1)
+
+      // Advancing past the 60s TTL (90s) must keep the 120s timer armed and NOT wake early.
+      t.mock.timers.tick(90_000)
+      watcher.pollNow()
+      await Promise.resolve()
+      assert.equal(followups.length, 0)
+      assert.equal(watcher.status().pendingTimers, 1)
+
+      // Only once 120s elapses (+ coalesce >= 20ms) does it fire.
+      t.mock.timers.tick(30_000)
+      t.mock.timers.tick(50)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      assert.equal(followups.length, 1)
+      assert.ok(followups[0]?.includes('two minutes elapsed'))
+    } finally {
+      watcher.dispose()
+    }
+  })
+
+  test('extractAttemptBackgroundSignals recognizes ACP "Run schedule" title for both one-shot and recurring cron', () => {
+    const rec = new RunRecording()
+    rec.append({ kind: 'step', stepKey: 'rs-1', stepKind: 'tool', state: 'DONE', text: '', tool: { name: 'Run schedule', args: { DurationSeconds: 90, Prompt: 'one-shot check' } } })
+    rec.append({ kind: 'step', stepKey: 'rs-2', stepKind: 'tool', state: 'DONE', text: '', tool: { name: 'Run schedule', args: { CronExpression: '*/5 * * * *', Prompt: 'cron poll' } } })
+    const sig = extractAttemptBackgroundSignals(rec)
+    assert.equal(sig.schedules.length, 1)
+    assert.equal(sig.schedules[0]?.prompt, 'one-shot check')
+    assert.equal(sig.recurringCrons.length, 1)
+    assert.equal(sig.recurringCrons[0]?.cronExpression, '*/5 * * * *')
+  })
+
+  test('one-shot schedules above the 32-bit setTimeout ceiling re-arm instead of waking immediately', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const followups: string[] = []
+    const watcher = new BackgroundWakeWatcher({
+      getConfig: () => ({ ...defaultConfig(), backgroundWakeup: true }),
+      coalesceMs: 10,
+      resolveAgent: async () => ({ status: 'idle', inbox: { nextTurn: [] }, followup: (m) => followups.push(String((m.content[0] as { text?: string })?.text)) }),
+    })
+    try {
+      const rec = new RunRecording()
+      rec.append({ kind: 'step', stepKey: 'monthly-sched', stepKind: 'tool', state: 'RUNNING', text: '', tool: { name: 'Run schedule', args: { DurationSeconds: 30 * 24 * 3600, Prompt: 'monthly check' } } })
+      rec.settle(null)
+      watcher.onAttemptSettled({ sessionKey: 'monthly-1', conversationId: 'conv-monthly', transport: 'cli', recording: rec, failure: null, superseded: false })
+      assert.equal(watcher.status().pendingTimers, 1)
+      t.mock.timers.tick(50)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      assert.equal(followups.length, 0, 'must not overflow to an immediate wake')
+      t.mock.timers.tick(25 * 24 * 3600 * 1000)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      assert.equal(followups.length, 0)
+      assert.equal(watcher.status().pendingTimers, 1)
+      t.mock.timers.tick(6 * 24 * 3600 * 1000)
+      t.mock.timers.tick(50)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      assert.equal(followups.length, 1)
+      assert.ok(followups[0]?.includes('monthly check'))
+    } finally {
+      watcher.dispose()
+    }
+  })
+
+  test('absurd DurationSeconds values are clamped to the supported schedule ceiling', () => {
+    const rec = new RunRecording()
+    rec.append({ kind: 'step', stepKey: 'huge-sched', stepKind: 'tool', state: 'DONE', text: '', tool: { name: 'Run schedule', args: { DurationSeconds: 1e12, Prompt: 'way too long' } } })
+    const sig = extractAttemptBackgroundSignals(rec)
+    assert.equal(sig.schedules.length, 1)
+    assert.ok((sig.schedules[0]?.delayMs ?? 0) <= 366 * 24 * 3600 * 1000)
+  })
+
+  test('watch-state pruning bounds every per-session dedup collection', () => {
+    const st = createWatchState('prune-1')
+    for (let i = 0; i < 200; i++) {
+      st.seenWakeKeys.add(`wake-${i}`)
+      st.seenMessageKeys.add(`msg-${i}`)
+      st.resolvedSubagents.add(`sub-${i}`)
+      st.knownTaskLogs.set(`task-${i}`, { file: `task-${i}`, path: `/tmp/task-${i}`, terminalReported: false })
+      st.knownSubagents.set(`agent-${i}`, 'RUNNING')
+      st.messageParseRetries.set(`retry-${i}`, i)
+    }
+    pruneWatchState(st, 50)
+    assert.equal(st.seenWakeKeys.size, 50)
+    assert.equal(st.seenMessageKeys.size, 50)
+    assert.equal(st.resolvedSubagents.size, 50)
+    assert.equal(st.knownTaskLogs.size, 50)
+    assert.equal(st.knownSubagents.size, 50)
+    assert.equal(st.messageParseRetries.size, 50)
+    assert.ok(st.seenWakeKeys.has('wake-199'), 'newest dedup keys must survive')
+  })
+
+  test('watcher session bookkeeping evicts least-recently-used idle sessions beyond the bound', () => {
+    const watcher = new BackgroundWakeWatcher({
+      getConfig: () => ({ ...defaultConfig(), backgroundWakeup: true }),
+      resolveAgent: async () => null,
+    })
+    try {
+      const internals = watcher as unknown as {
+        getOrCreateSession(key: string): unknown
+        sessions: Map<string, unknown>
+      }
+      for (let i = 0; i < 300; i++) internals.getOrCreateSession(`idle-session-${i}`)
+      assert.ok(internals.sessions.size <= 128, 'idle session states must stay bounded')
+      assert.ok(internals.sessions.has('idle-session-299'), 'recent sessions remain tracked')
+      assert.equal(internals.sessions.has('idle-session-0'), false, 'oldest idle session is evicted')
     } finally {
       watcher.dispose()
     }

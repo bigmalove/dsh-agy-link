@@ -83,6 +83,7 @@ export interface CommandDeps {
   notifyPicker?: () => void
   runDoctor: () => Promise<string>
   sessions?: () => { get(id: unknown): unknown } | undefined
+  sessionWorkspace?: (sessionId: string) => string | undefined
   goals?: () => GoalServiceLike | undefined
   agents?: () => { get(id: unknown): unknown } | undefined
   imageService?: () => import('../image.ts').ImageService
@@ -166,6 +167,7 @@ export const HELP = [
   '- `/agy settings [show|<json-or-path>|clear]` — set per-session `agy --settings` override',
   '- `/agy transport [cli|acp|status]` — switch between CLI `-p` and persistent `agy acp`',
   '- `/agy wakeup [on|off|status]` — toggle cross-turn background timer/task wakeup or inspect active watches',
+  '- `/agy quota-poll <1-1440>` (`/agy quota-interval`) — set the background full quota scan interval in minutes',
   '- `/agy effort <low|medium|high|xhigh|max|default>` — default reasoning effort',
   '- `/agy dispatch [minutes|off]` — credential-slot wait cap per attempt (omit to inspect; `off` = unlimited)',
   '- `/agy dispatch-retries <n>` — extra dispatch attempts after the cap',

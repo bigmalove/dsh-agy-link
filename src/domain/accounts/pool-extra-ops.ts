@@ -2,6 +2,7 @@
 // from PoolAdmin to keep admin.ts well below the 600-line module budget.
 import {
   argonSharesGoogleGroup,
+  isArgonModel,
   modelFamilyOf,
   sharedArgonPeerFamily,
   type AccountPoolData,
@@ -276,8 +277,13 @@ export function recordCreditsFailureInData(
   if (!acc) return null
   const now = opts.now ?? Date.now()
   if (!opts.advanceOnly) {
-    // 429/credits cooldown timers are disabled; only zero balance on confirmed depletion.
-    if (acc.creditsCooldown) delete acc.creditsCooldown
+    const failures = (acc.creditsCooldown?.consecutiveFailures ?? 0) + 1
+    const DEPLETED_COOLDOWN_BASE_MS = 60 * 60_000
+    const DEPLETED_COOLDOWN_CAP_MS = 6 * 60 * 60_000
+    const cooldownUntil = opts.depleted
+      ? now + Math.min(DEPLETED_COOLDOWN_BASE_MS * failures, DEPLETED_COOLDOWN_CAP_MS)
+      : cooldownUntilFor(data, failures, reason, opts.serverResetTime, now)
+    acc.creditsCooldown = { cooldownUntil, reason, consecutiveFailures: failures, recordedAt: now }
     if (opts.depleted) {
       acc.aiCreditsBalance = 0
       acc.aiCreditsUpdatedAt = now
@@ -345,4 +351,55 @@ export function setAccountBankedResetsInData(data: AccountPoolData, id: string, 
   if (next === undefined) delete acc.bankedResets
   else acc.bankedResets = next
   return true
+}
+
+/** Purge stale Argon quota/group/cooldown/pointer residue from Free/Plus accounts (e.g. post-downgrade). */
+export function pruneStarterArgonResidue(acc: ManagedAccount, data?: AccountPoolData): boolean {
+  if (acc.planTier !== 'free' && acc.planTier !== 'plus') return false
+  let changed = false
+  if (acc.quotas?.argon !== undefined) {
+    delete acc.quotas.argon
+    changed = true
+  }
+  if (acc.dedicatedGroups?.includes('argon')) {
+    acc.dedicatedGroups = acc.dedicatedGroups.filter((f) => f !== 'argon')
+    changed = true
+  }
+  if (acc.cooldowns?.argon !== undefined) {
+    delete acc.cooldowns.argon
+    changed = true
+  }
+  if (acc.modelCooldowns) {
+    for (const slug of Object.keys(acc.modelCooldowns)) {
+      if (isArgonModel(slug)) {
+        delete acc.modelCooldowns[slug]
+        changed = true
+      }
+    }
+  }
+  if (data?.activeAccountIds?.argon === acc.id) {
+    delete data.activeAccountIds.argon
+    changed = true
+  }
+  return changed
+}
+
+/** Purge stale Argon residue across starter accounts and clear orphaned `activeAccountIds.argon`. */
+export function prunePoolStarterResidue(
+  data: AccountPoolData,
+  hasArgon: (acc: ManagedAccount) => boolean,
+): boolean {
+  let changed = false
+  for (const acc of data.accounts) {
+    if (pruneStarterArgonResidue(acc, data)) changed = true
+  }
+  const argonId = data.activeAccountIds?.argon
+  if (argonId) {
+    const argonAcc = data.accounts.find((a) => a.id === argonId)
+    if (!argonAcc || !hasArgon(argonAcc)) {
+      delete data.activeAccountIds!.argon
+      changed = true
+    }
+  }
+  return changed
 }

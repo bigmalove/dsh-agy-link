@@ -123,3 +123,104 @@ test('issue #286: a >=20% message-count drop still compacts (regression)', () =>
   assert.equal(res.binding, undefined)
   assert.ok(res.compactionNotice)
 })
+
+test('tool results containing <compacted-summary> or compact-checkpoint never trigger false compaction', () => {
+  const base = history(20, 400)
+  const toolRead = {
+    id: 't-read',
+    role: 'tool',
+    toolCallId: 'tc-1',
+    source: { kind: 'tool', callId: 'tc-1' },
+    content: [{
+      type: 'text',
+      text: 'Showing lines 1-20 of 5321\n4: <compacted-summary>\n5: ## Conversation Checkpoint Summary\n6: </compacted-summary>',
+    }],
+  }
+  const proseDiscuss = msg('assistant', 'We fixed `<compacted-summary>` and `compact-checkpoint` parsing.', 'a-prose')
+  const messages = [
+    { id: 'chk-1', role: 'user', content: [{ type: 'text', text: '<compacted-summary>real checkpoint</compacted-summary>' }], source: { kind: 'compact-checkpoint', compactionId: 'cp-1' } },
+    ...base,
+    toolRead,
+    proseDiscuss,
+  ]
+  const surface = compactionSurface(messages as never[])
+  assert.equal(surface.key, 'chk-1:54', 'only the real compact-checkpoint supplies surface.key')
+
+  const { resolve } = harness(baseBinding({
+    lastMessageCount: 20,
+    lastCompactionKey: 'chk-1:54',
+    lastSurfaceChars: 8_000,
+  }))
+  const res = resolve(messages as never[])
+  assert.ok(res.binding, 'reading context-transfer/*.md via read_file must not invalidate the conversation')
+  assert.equal(res.compactionNotice, undefined)
+})
+
+test('in-place prune with an earlier checkpoint emits compactionNotice without re-scraping the stale summary', () => {
+  const toolRead = {
+    id: 't-read',
+    role: 'tool',
+    toolCallId: 'tc-2',
+    source: { kind: 'tool', callId: 'tc-2' },
+    content: [{ type: 'text', text: '<compacted-summary>\n5: stale read output\n</compacted-summary>' }],
+  }
+  const checkpoint = {
+    id: 'chk-30',
+    role: 'user',
+    source: { kind: 'compact-checkpoint', compactionId: 'cp-30' },
+    content: [{ type: 'text', text: '<compacted-summary>Turn 30 old summary</compacted-summary>' }],
+  }
+  const prunedHistory = [checkpoint, ...history(198, 700), toolRead]
+  const surface = compactionSurface(prunedHistory as never[])
+  const { resolve } = harness(baseBinding({
+    lastMessageCount: 200,
+    lastCompactionKey: surface.key,
+    lastSurfaceChars: 200 * 820,
+  }))
+  const res = resolve(prunedHistory as never[])
+  assert.equal(res.binding, undefined, 'in-place prune (>8% shrink) still resets the agy session')
+  assert.ok(res.compactionNotice)
+  assert.equal(res.compactionNotice.items, 0, 'in-place prune dropped 0 messages')
+  assert.equal(res.compactionNotice.summary, undefined, 'must not re-display Turn 30 old summary or tool output')
+})
+
+test('source.kind compact-checkpoint rotates surface.key and extracts its fresh summary', () => {
+  const messages = [
+    {
+      id: 'chk-42',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'cp-42' },
+      content: [{ type: 'text', text: 'Checkpoint preamble\n\n<compacted-summary>Turn 42 fresh summary</compacted-summary>' }],
+    },
+    ...history(10, 400),
+  ]
+  const { resolve } = harness(baseBinding({
+    lastMessageCount: 200,
+    lastCompactionKey: 'chk-30:55',
+    lastSurfaceChars: 200 * 820,
+  }))
+  const res = resolve(messages as never[])
+  assert.equal(res.binding, undefined)
+  assert.equal(res.compactionNotice?.summary, 'Turn 42 fresh summary')
+  assert.equal(res.compactionNotice?.items, 189)
+})
+
+test('assistant prose quoting a fenced <compacted-summary> example never arms or rotates the compaction surface', () => {
+  const quoted = msg(
+    'assistant',
+    'The detector looks for a block like:\n```md\n<compacted-summary>\nexample summary\n</compacted-summary>\n```\nand mentions `compact-checkpoint`.',
+    'a-quoted',
+  )
+  const messages = [
+    msg('user', 'How does prompt-binding.ts detect compaction?', 'u-1'),
+    quoted,
+    msg('user', 'Are there any edge cases?', 'u-2'),
+    msg('assistant', 'It also reads `compact-checkpoint` and `<compacted-summary>` tags.', 'a-inline'),
+    msg('user', 'Continue', 'u-3'),
+  ]
+  assert.equal(compactionSurface(messages).key, undefined, 'code-fenced examples are prose, not compaction artifacts')
+  const { resolve } = harness(baseBinding({ lastMessageCount: 5, lastSurfaceChars: compactionSurface(messages).chars }))
+  const res = resolve(messages)
+  assert.ok(res.binding, 'normal continuation must keep the agy conversation')
+  assert.equal(res.compactionNotice, undefined)
+})

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,7 +12,7 @@ import { defaultConfig } from '../../../src/common/types.ts'
 import { extractAttemptBackgroundSignals, isBackgroundWakeupNotice, matchesTimerCondition } from '../../../src/features/background/schedule-parse.ts'
 import { AcpSessionPool } from '../../../src/features/acp/pool.ts'
 import { BackgroundWakeWatcher } from '../../../src/features/background/watcher.ts'
-import { setAgyDbDir } from '../../../src/runtime/agy/db/paths.ts'
+import { getAgyDbDir, setAgyDbDir } from '../../../src/runtime/agy/db/paths.ts'
 import { agyCommandDefinition } from '../../../src/host/commands.ts'
 import { createHostServices } from '../../../src/host/services.ts'
 import { sandboxEnv } from '../../helpers/sandbox-env.ts'
@@ -23,8 +23,8 @@ import { registerRoutes } from '../../../src/transport/http/router.ts'
 describe('cross-turn background wakeup, slice 1: one-shot schedule timers', () => {
   test('config resolves and clamps backgroundWakeup knobs with env overrides', () => {
     const def = defaultConfig()
-    // Opt-in: a fresh install must not start speaking on its own after the turn.
-    assert.equal(def.backgroundWakeup, false)
+    // On by default so agy schedule timers and background tasks wake consistently.
+    assert.equal(def.backgroundWakeup, true)
     assert.equal(def.backgroundWakeupTtlMinutes, 30)
     assert.equal(def.backgroundWakeupMaxPerSession, 12)
 
@@ -423,7 +423,7 @@ describe('cross-turn background wakeup, slice 1: one-shot schedule timers', () =
 })
 
 describe('cross-turn background wakeup, slice 2: task logs, completion messages, subagents', () => {
-  const origDbDir = join(homedir(), '.gemini', 'antigravity-cli', 'conversations')
+  const origDbDir = getAgyDbDir()
 
   /** Build a throwaway conversation brain dir and point the resolver at it. */
   function makeBrain(convId: string): { root: string; brain: string; cleanup: () => void } {
@@ -687,11 +687,11 @@ describe('cross-turn background wakeup, slice 2: task logs, completion messages,
     }
   })
 
-  test('wakeup stays off unless backgroundWakeup is enabled', async () => {
+  test('wakeup stays off when backgroundWakeup is disabled', async () => {
     const { brain, cleanup } = makeBrain('conv-off')
     const followups: string[] = []
     const watcher = new BackgroundWakeWatcher({
-      getConfig: () => defaultConfig(),
+      getConfig: () => ({ ...defaultConfig(), backgroundWakeup: false }),
       coalesceMs: 25,
       resolveAgent: async () => ({
         status: 'idle',

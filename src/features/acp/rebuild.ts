@@ -6,11 +6,13 @@ import { lastHistoryIndex } from '../../provider/history-boundary.ts'
 // session is created with the same ADR-7 history digest the first-turn path
 // uses, and the conversation is told why the context looks new. Split out of
 // run-attempt.ts to keep that file inside the module size budget.
-import { resolveModelSlug } from '../../host/models.ts'
+import { resolveModelSlug } from '../../domain/models/parse.ts'
 import type { AttemptDeps, AttemptInput } from '../../provider/attempt.ts'
 import { deliverContext } from '../../provider/context-delivery.ts'
 import { buildDigest, utf8Bytes, wrapLiveRequest } from '../../provider/prompt-text.ts'
 import type { AcpProcess } from './client.ts'
+import { mergeAddDirs } from './turn-format.ts'
+import { AcpSessionHandoffError } from './session-handoff.ts'
 import type { AcpStdioMcpServer } from './session-ops.ts'
 
 /**
@@ -25,7 +27,9 @@ export async function rebuildAcpSession(opts: {
   input: AttemptInput
   proc: AcpProcess
   previousSid: string
+  onOpening?: (sid: string, rebuilding: boolean) => void
   workspaceRoot: string
+  openedCwd?: string
   mcpServers?: readonly AcpStdioMcpServer[]
 }): Promise<{ sid: string; prompt: string }> {
   const { deps, input, proc, previousSid, workspaceRoot } = opts
@@ -55,12 +59,16 @@ export async function rebuildAcpSession(opts: {
     await restoreDigest(input)
   }
   let sid = previousSid
-  if (input.addDirs.some(dir => !previousDirs.includes(dir))) {
+  const cwdChanged = opts.openedCwd !== undefined && opts.openedCwd !== workspaceRoot
+  if (cwdChanged || input.addDirs.some(dir => !previousDirs.includes(dir))) {
     // Close the abandoned initial session before reopening with expanded addDirs.
-    if (typeof proc.closeSession === 'function') void proc.closeSession(previousSid)
+    if (proc.closeSessionConfirmed) {
+      if (!await proc.closeSessionConfirmed(previousSid)) throw new AcpSessionHandoffError('Rebuild close unconfirmed')
+    } else await proc.closeSession?.(previousSid)
     const reopened = await proc.openSession({
       cwd: workspaceRoot,
-      addDirs: input.addDirs,
+      addDirs: mergeAddDirs(input.addDirs, input.cfg.addDirs),
+      ...(opts.onOpening ? { onOpening: opts.onOpening } : {}),
       ...(opts.mcpServers ? { mcpServers: opts.mcpServers } : {}),
       model: resolveModelSlug(input.activeModel || input.cfg.defaultModel),
       ...(input.effort ? { effort: input.effort } : {}),

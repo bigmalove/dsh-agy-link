@@ -19,10 +19,10 @@ import { resolveWaterfallRoute, type BankedResetHint, type WaterfallRouteDecisio
 import { buildGeminiKeyAccount } from '../host/gemini-key-store.ts'
 import { readGeminiKeyPoolSnapshot, type GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
-import { accountIdForSessionKey, type SessionStore } from '../host/sessions.ts'
+import { accountIdForSessionKey } from '../common/session-binding.ts'
+import type { SessionStore } from '../host/sessions.ts'
 import {
   PREFERRED_CLAUDE,
-  PREFERRED_GEMINI_ARGON,
   PREFERRED_GEMINI_HYDROGEN,
   PREFERRED_OPENAI,
 } from '../common/model-lineup.ts'
@@ -151,8 +151,8 @@ export function pickAuxFallbackCandidate(
   const reqSlug = resolveModelSlug(requestedModel)
   const seen = new Set<string>(reqSlug ? [reqSlug] : [])
   const sameFamilyMap: Partial<Record<ModelFamily, readonly string[]>> = {
-    google: [PREFERRED_GEMINI_HYDROGEN, PREFERRED_GEMINI_ARGON],
-    argon: [PREFERRED_GEMINI_HYDROGEN, PREFERRED_GEMINI_ARGON],
+    google: [PREFERRED_GEMINI_HYDROGEN],
+    argon: [PREFERRED_GEMINI_HYDROGEN],
     anthropic: [PREFERRED_CLAUDE],
     openai: [PREFERRED_OPENAI],
   }
@@ -367,8 +367,8 @@ export async function selectSessionAccount(input: AccountSelectionInput): Promis
 
   const avoid = new Set(input.avoidAccountIds ?? [])
   const quotaModel = (input.quotaModel ?? '').trim()
-  const quotaClear = (acc: ManagedAccount | undefined): acc is ManagedAccount =>
-    acc !== undefined && !avoid.has(acc.id) && (quotaModel === '' || isModelQuotaClear(acc, family, quotaModel, Date.now()))
+  const quotaClear = (acc: ManagedAccount | undefined, lowQuotaCooldown: boolean): acc is ManagedAccount =>
+    acc !== undefined && !avoid.has(acc.id) && (quotaModel === '' || isModelQuotaClear(acc, family, quotaModel, Date.now(), lowQuotaCooldown))
 
   const evaluate = (curCfg: PluginConfig) => {
     const rawPoolData = pool?.getPoolData?.(curCfg.proxyUrl?.trim() || undefined)
@@ -382,7 +382,7 @@ export async function selectSessionAccount(input: AccountSelectionInput): Promis
           const picked = (quotaModel !== '' || hasAvoid) && typeof pool.findAccount === 'function'
             ? pool.findAccount(family, activeModel, quotaModel !== '' ? quotaModel : undefined, input.avoidAccountIds) ?? undefined
             : pool.selectAccount(family, activeModel) ?? undefined
-          return quotaClear(picked) ? picked : undefined
+          return quotaClear(picked, curCfg.lowQuotaCooldown) ? picked : undefined
         }
       : undefined
     const useUnifiedManual = curCfg.authMode === 'pool_fallback' && curCfg.poolSelectionPolicy === 'manual_order'

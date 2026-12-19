@@ -11,7 +11,7 @@
 | 模型列表与真实档位 | `agy models`（及配额 `agentModelSorts` 辅助） | `listModels`、`/plugins/agy-link/status.catalogModels`、`/plugins/agy-link/status.accountModels`、`/agy models` |
 | 单账号模型展示收敛（0 冗余） | `buildAccountModelRows()`（`src/common/account-models.ts`） | 账号卡片展开列表（优先该账号真实发现目录 `accountModels[acc.id]`，回退折叠 `-tiered`/档位后缀、过滤 `-sonar`/`-image`、按名称去重；未知余量不伪造 `100%`） |
 
-当前基准阵容（`agy >= 1.5.15`）：`gemini-4-neon`（low/medium/high/xhigh[Extra]）、`gemini-4-carbon`（low/medium/high，Pro/Ultra）、`gemini-4-argon`（low/medium/high）、`gemini-4-hydrogen`（low/medium/high/xhigh[Extra]，全用户开放）、`gemini-pro-orchestrator-neon`、`gemini-pro-orchestrator`（Orchestrator (Carbon)）、`gemini-pro-orchestrator-argon`、`gemini-3.8-flash`（low/medium/high）、`claude-opus-5-5`（low/medium/high）、`claude-sonnet-5-5`（low/medium/high）、`gpt-oss-120b-medium`。已下线型号（`claude-*-4-6*`）不进入默认兜底目录。
+当前基准阵容（`agy >= 1.5.20`）：`gemini-4-neon`（low/medium/high/xhigh）、`gemini-4-carbon`（low/medium/high）、`gemini-4-hydrogen`（low/medium/high/xhigh）、`gemini-pro-orchestrator-neon`（Orchestrator (Neon)）、`gemini-pro-orchestrator`（Orchestrator (Carbon)）、`gemini-pro-orchestrator-argon`（Orchestrator (Argon)）、`claude-opus-5-5`（low/medium/high）、`claude-sonnet-5-5`（low/medium/high）。已下线型号（`gemini-4-argon`、`gemini-3.8-flash`、`gpt-120b`/`gpt-oss-120b-medium` 与 `claude-*-4-6*`）不进入默认兜底目录（2026-11-30 下线）。
 
 ## 2. `agy models` 静默未登录兜底识别（issue #122 根治）
 
@@ -31,12 +31,14 @@
 ## 3. Argon 与套餐权限判定优先级（`accountHasArgon` 与 `getAccountCatalog`）
 
 1. 当单账号自身已完成 `agy models` 真实探测（`getAccountCatalog(acc.id)?.source === 'discovered'`）时，`getModelsForAccount` 直接返回该账号自身目录（0 串染）；未探测账号通过 `getAccountCatalog` 严格返回 `undefined`，绝不借用其他账号的 `this.current`。
-2. 当单账号尚未完成 `agy models` 探测时，`accountHasArgon(acc, pool, catalog)` 按优先级判定：
+2. 当单账号尚未完成 `agy models` 探测或处于降级后状态时，`accountHasArgon(acc, pool, catalog)` 按优先级判定：
+   - `acc.planTier === 'free' || acc.planTier === 'plus'` → `false`（Starter 套餐绝不拥有 Argon，即使磁盘缓存仍残留 Pro 目录；降级、`updateAccountQuotas` 与 `runBootHygiene()` 同步清理残留 `quotas.argon` / `dedicatedGroups` / `cooldowns.argon` / 孤立 `activeAccountIds.argon` 并调用 `catalog.invalidateAccount(acc.id)` 清掉陈旧目录）
    - `acc.quotas?.argon !== undefined` → `true`
    - `pool?.hasDedicatedGroup(acc.id, 'argon')` → `true`
    - `acc.quotas?.google?.models?.some(isArgonModel)` 或 `isArgonModel(acc.quotas?.google?.description)` → `true`
-   - 若 `acc.quotas?.google?.models` 已枚举单模型列表且不含 Argon（免费层特征）→ `false`（防止共享 `this.current` 污染免费号）
+   - 若 `acc.quotas?.google?.models` 已枚举单模型列表且不含 Argon，或 `quotas.google.description` 显式列名现代 `Gemini 4` / `Hydrogen` 成员而不含 Argon → `false`（防止陈旧目录污染免费号；传统泛称描述 `Gemini Flash, Gemini Pro` 仍交由 `catalog` 判断以兼容 issue #68）
    - 否则若 `catalog?.source === 'discovered'`（如无单模型明细的共享池，issue #68）→ 以 `catalog.models` 是否含 Argon 决定；`DedicatedGroupSource.catalogForAccount` 通过 `explainIneligibility`、`PoolAdmin` 与 `getPoolData` 透传给选号与可用账号解析。
+   - **UI 防幽灵条**：`AccountsPanel` 仅在 `!argonSharesGoogleGroup(acc) && acc.quotas.argon !== undefined && hasArgon` 时渲染独立 `Argon` 配额栏，禁止在无 `quotas.argon` 账本时渲染空 `Argon · 周额度 —`。
 3. **`t=0ms` 切号即时 Argon 投影**：当 `this.current` 来自免费号（不含 Argon），而用户刚切到具备 Argon 额度的 Pro/Ultra 账号且后台 `agy models` 尚未返回时，`getModelsForAccount` 在 `t=0ms` 即刻合并已知 Argon 条目。
 
 ## 4. 切换账号 → DSH 会话框模型选择器实时同步闭环
@@ -73,6 +75,7 @@ DSH 前端 `ModelCatalogDirectory.load()` 在首次加载（`status === 'ready'`
 
 - 当模型拒绝 `--effort` 时，`streamWithEffortRetry()` 自动去掉 `--effort` 无感重放一次。
 - 仅当已发现的实时目录未声明该模型支持档位（`catalogAdvertisesEffort(model) === false`）时，才写入 `effort-unsupported.json` 并广播 `notifyPicker()`（避免 `loadCodeAssist` 瞬时超时造成永久误学，issue #115）。
+- `agy_ask` 档位优先级：`args.effort` > model 词内档位（如 `"gemini medium"`）> 经目录能力校验的 `askDefaultEffort`（profile/runtime/env 配置，不经 HTTP 设置或镜像到 `/status`）> 共享 `defaultEffort`（默认 high-first）；已学拒绝清单对新默认值同样生效。
 
 ## 6. Orchestrator 上下级模型与思考档位（issue #174）
 

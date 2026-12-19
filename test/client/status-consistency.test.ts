@@ -230,7 +230,7 @@ test('SessionStatus turns amber when google/all accounts are cooling, and stays 
   }
 })
 
-test('setActiveAccount rejects quota-benched accounts but no longer locks on 429, consistently with getActiveAccountId', async () => {
+test('setActiveAccount rejects cooldown/quota-benched accounts consistently with getActiveAccountId', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-status-active-'))
   try {
     const pool = new AccountPoolManager(dir)
@@ -253,15 +253,10 @@ test('setActiveAccount rejects quota-benched accounts but no longer locks on 429
     assert.equal(pool.setActiveAccount(second.id, 'google'), true)
     assert.equal(pool.getActiveAccountId('google'), second.id)
 
-    // 429 failures no longer write a local cooldown, so they never lock pinning.
+    // Local 429 cooldown also blocks setActiveAccount until cleared.
     pool.recordFailure(first.id, 'google', '429 Rate Limit', new Date(now + 60_000).toISOString())
-    assert.equal(
-      pool.getAccounts().find((a) => a.id === first.id)?.cooldowns?.google,
-      undefined,
-      '429 must not write a family cooldown',
-    )
-    assert.equal(pool.setActiveAccount(first.id, 'google'), true, 'a 429 no longer locks the account')
-    assert.equal(pool.getActiveAccountId('google'), first.id)
+    assert.equal(pool.setActiveAccount(first.id, 'google'), false, 'cannot pin cooling account')
+    assert.equal(pool.getActiveAccountId('google'), second.id)
 
     // /agy pool command reflects quota-limited instead of Ready.
     pool.updateAccountQuotas(second.id, {
@@ -431,4 +426,54 @@ test('AccountsPanel prefers fresh quotaUnavailable.actionUrl over stale authErro
   assert.ok(noteHtml.includes('href="https://accounts.google.com/v3/signin/continue?plt=abc123'))
   assert.ok(noteHtml.includes('authuser=g98%40example.com'))
   assert.ok(noteHtml.includes('quota.copyVerifyLink'))
+})
+
+test('downgraded Free account with stale Pro catalog never renders phantom Argon row or label', () => {
+  const t = ((k: string) => k) as never
+  const now = Date.now()
+  const downgradedJack = {
+    id: 'acc_jack_free',
+    alias: 'jack',
+    dir: '/tmp/jack',
+    enabled: true,
+    createdAt: 1,
+    planTier: 'free',
+    planTierSource: 'acp',
+    cooldowns: {},
+    quotas: {
+      google: {
+        weeklyFraction: 0.99,
+        weeklyResetTime: new Date(now + 6 * 86_400_000).toISOString(),
+        description: 'Models within this group: Gemini 4 Hydrogen',
+        updatedAt: now,
+      },
+    },
+  }
+  const tree = JSON.stringify(AccountsPanel({
+    t,
+    pool: { mode: 'sequential', accounts: [downgradedJack], primaryAccountId: downgradedJack.id } as never,
+    accounts: [downgradedJack] as never,
+    accountModels: {
+      [downgradedJack.id]: [
+        { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+        { id: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+      ] as never,
+    },
+    loadingAction: null,
+    proxyInputs: {},
+    setProxyInputs: () => {},
+    editingProxyId: null,
+    setEditingProxyId: () => {},
+    aliasInputs: {},
+    setAliasInputs: () => {},
+    editingAliasId: null,
+    setEditingAliasId: () => {},
+    expandedModels: { [downgradedJack.id]: true },
+    toggleExpand: () => {},
+    optimisticActiveByFamily: {},
+    warmupState: null,
+    handlers: noopHandlers,
+  }))
+  assert.equal(tree.includes('"data-family":"argon"'), false, 'Free card with stale catalog must not render Argon bar')
+  assert.equal(tree.includes('Argon'), false, 'no Argon label anywhere on downgraded Free card')
 })

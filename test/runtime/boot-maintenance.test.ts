@@ -220,52 +220,54 @@ test('the plugin source wires deferred maintenance instead of doing it inline at
   assert.equal(/pool\.sweepStaleStaging\(\)/.test(hygiene), false, 'staging sweep must not run on the load path')
   assert.equal(/ecosystem\?\.syncAll\(\)/.test(hygiene), false, 'the ecosystem mirror must not run on the load path')
   const index = readFileSync(join(process.cwd(), 'src/index.ts'), 'utf8')
+  const wiring = readFileSync(join(process.cwd(), 'src/host/plugin-wiring.ts'), 'utf8')
   assert.match(index, /scheduleBootMaintenance\(/)
   assert.match(index, /syncAllAsync\(\)/)
   // The boot probe must not fan the model discovery out over the whole pool.
-  assert.match(index, /if \(getConfig\(\)\.poolWideCatalog\)/)
-  assert.match(index, /activeRunCount\(\) > 0/)
+  assert.match(wiring, /if \(getConfig\(\)\.poolWideCatalog\)/)
+  assert.match(wiring, /activeRunCount\(\) > 0/)
 })
 
 test('runMaintenancePassAsync awaits async syncEcosystem and isolates step failures', async () => {
-  await new Promise<void>((resolve, reject) => {
-    withTempDir((dir) => {
-      const isolated = join(dir, 'acc-a')
-      const systemHome = join(dir, 'acc-primary')
-      const presence = presenceDirOf(isolated)
-      mkdirSync(presence, { recursive: true })
-      const stale = join(presence, 'dead.lock')
-      writeFileSync(stale, '')
-      const old = new Date(Date.now() - PRESENCE_LOCK_MAX_AGE_MS - 60_000)
-      utimesSync(stale, old, old)
-      mkdirSync(presenceDirOf(systemHome), { recursive: true })
-      writeFileSync(join(presenceDirOf(systemHome), 'dead.lock'), '')
+  // The async sweeps read the directories after the first await: keep them until the pass settles.
+  const dir = mkdtempSync(join(tmpdir(), 'agy-boot-maint-'))
+  try {
+    const isolated = join(dir, 'acc-a')
+    const systemHome = join(dir, 'acc-primary')
+    const presence = presenceDirOf(isolated)
+    mkdirSync(presence, { recursive: true })
+    const stale = join(presence, 'dead.lock')
+    writeFileSync(stale, '')
+    const old = new Date(Date.now() - PRESENCE_LOCK_MAX_AGE_MS - 60_000)
+    utimesSync(stale, old, old)
+    mkdirSync(presenceDirOf(systemHome), { recursive: true })
+    writeFileSync(join(presenceDirOf(systemHome), 'dead.lock'), '')
 
-      let synced = false
-      const logs: string[] = []
-      runMaintenancePassAsync({
-        accounts: () => [
-          { id: 'a', dir: isolated, enabled: true } as never,
-          { id: 'primary', dir: systemHome, systemHome: true, enabled: true } as never,
-        ],
-        sweepStaging: () => 1,
-        sweepLogs: () => { throw new Error('boom') },
-        syncEcosystem: async () => {
-          await new Promise((r) => setTimeout(r, 10))
-          synced = true
-        },
-        log: (m) => logs.push(m),
-        reapOrphans: false,
-      }).then((res) => {
-        assert.equal(synced, true, 'must await async syncEcosystem')
-        assert.equal(res.presence, 1)
-        assert.equal(res.staging, 1)
-        assert.equal(res.logs, 0)
-        assert.equal(typeof reapOrphanedMcpServersAsync, 'function')
-        resolve()
-      }, reject)
+    let synced = false
+    const logs: string[] = []
+    const res = await runMaintenancePassAsync({
+      accounts: () => [
+        { id: 'a', dir: isolated, enabled: true } as never,
+        { id: 'primary', dir: systemHome, systemHome: true, enabled: true } as never,
+      ],
+      sweepStaging: () => 1,
+      sweepLogs: () => { throw new Error('boom') },
+      syncEcosystem: async () => {
+        await new Promise((r) => setTimeout(r, 10))
+        synced = true
+      },
+      log: (m) => logs.push(m),
+      reapOrphans: false,
     })
-  })
+    assert.equal(synced, true, 'must await async syncEcosystem')
+    assert.equal(res.presence, 1)
+    assert.equal(res.staging, 1)
+    assert.equal(res.logs, 0)
+    assert.ok(logs.some((m) => /maintenance: Error: boom/.test(m)), 'a failing step is reported, not swallowed')
+    assert.equal(typeof reapOrphanedMcpServersAsync, 'function')
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
 })
 
 test('scheduleBootMaintenance prevents overlapping async passes', async () => {

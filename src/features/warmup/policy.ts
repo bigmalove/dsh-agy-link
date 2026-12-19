@@ -3,8 +3,9 @@
 // Zero direct HTTP endpoints or spoofed headers — probes run exclusively via
 // the official `agy` CLI binary.
 import { extractHttpsActionUrlFromText } from '../../common/action-url.ts'
+import { isValidationRequiredText } from '../../common/upstream-refusal.ts'
 import { argonSharesGoogleGroup, modelFamilyOf, modelMatches, type FamilyQuotaInfo, type ManagedAccount, type ModelFamily } from '../../common/pool-types.ts'
-import type { WarmupWindowMode } from '../../common/types.ts'
+import { looksLikeTosViolation, type WarmupWindowMode } from '../../common/types.ts'
 import { isFamilyCooling } from '../../common/quota-bench.ts'
 import { PREFERRED_CLAUDE, PREFERRED_GEMINI_HYDROGEN, PREFERRED_OPENAI } from '../../common/model-lineup.ts'
 import { EFFORT_SUFFIXES } from '../../common/reasoning.ts'
@@ -323,8 +324,9 @@ export function planWarmupTargets(params: {
   isCoolingDown(key: string, cooldownMs: number): boolean
   lastRecordedAt?(key: string): number | undefined
   hasModelSpecificPark?: (identity: string, family: ModelFamily) => boolean
+  lowQuotaCooldown?: boolean
 }): WarmupPlan {
-  const { account, force, ignoreFailureBackoff, configuredModels, catalogModels, windows = 'weekly', slidingIdleKeys, now, isCoolingDown, lastRecordedAt, hasModelSpecificPark } = params
+  const { account, force, ignoreFailureBackoff, configuredModels, catalogModels, windows = 'weekly', slidingIdleKeys, now, isCoolingDown, lastRecordedAt, hasModelSpecificPark, lowQuotaCooldown = true } = params
   const identity = account.email || account.id
 
   if (configuredModels !== undefined && configuredModels.length === 0) {
@@ -342,7 +344,7 @@ export function planWarmupTargets(params: {
     if (!isWarmupFamilyActive(account, fam, catalogModels)) continue
     const q: FamilyQuotaInfo | undefined = quotas[fam]
     if (!q) continue
-    if (!force && isFamilyCooling(account, fam, now)) continue
+    if (!force && isFamilyCooling(account, fam, now, lowQuotaCooldown)) continue
     const model = pickWarmupModelForFamily(fam, monitored, account, catalogModels)
     // Parked: the specific model is gone upstream (see MODEL_UNAVAILABLE_PARK_MS).
     // Switching to another model or clicking manual warmup unblocks immediately;
@@ -455,9 +457,8 @@ export function describeWarmupError(status: number, body: string): WarmupErrorIn
     (parsedActionUrl && !parsedActionUrl.startsWith('https://forms.gle/') && !parsedActionUrl.startsWith('https://support.google.com/') ? parsedActionUrl : undefined) ??
     /"validation_url"\s*:\s*"([^"]+)"/.exec(body)?.[1] ??
     /(https:\/\/accounts\.google\.com\/[^\s"')]+)/.exec(body)?.[1]
-  const terminal =
-    /TOS_VIOLATION|violation of Terms of Service|service has been disabled in this account/i.test(body)
-  const isValidation = !terminal && /VALIDATION_REQUIRED|verify your account/i.test(body)
+  const terminal = looksLikeTosViolation(body)
+  const isValidation = !terminal && isValidationRequiredText(body)
   const suffix = appealUrl
     ? ` Appeal: ${appealUrl}`
     : isValidation && validationUrl

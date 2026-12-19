@@ -1,12 +1,9 @@
 // Account-pool administration and scheduling, extracted from AccountPoolManager.
-//
-// Everything here operates on the pool's `AccountPoolData` (the manager's
-// in-memory cache) and persists through injected callbacks, so this module
-// needs no host dependencies: the keychain hook, the scheduler and the
-// persistence/store are supplied by the caller. AccountPoolManager keeps thin
-// delegating methods with the original signatures, so callers are unchanged.
+// Operates on `AccountPoolData` and persists through injected callbacks.
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
+import type { Stats } from 'node:fs'
+import { sweepDirAsync, type SweepRun } from '../../common/dir-sweep.ts'
 import {
   argonSharesGoogleGroup,
   effectiveFamilyCooldown,
@@ -33,6 +30,7 @@ import {
   clearAccountCooldownOne,
   markCreditsAccountActiveInData,
   peekActiveAccountIdInData,
+  pruneStarterArgonResidue,
   recordCreditsFailureInData,
   recordCreditsSuccessInData,
   reorderAccountsInData,
@@ -167,6 +165,16 @@ export class PoolAdmin {
     return removed
   }
 
+  /** Non-blocking {@link sweepStaleStaging} for the deferred maintenance pass; stops when `run` does. */
+  sweepStaleStagingAsync(run: SweepRun, minAgeMs = 30 * 60_000): Promise<number> {
+    const cutoff = Date.now() - Math.max(0, minAgeMs)
+    return sweepDirAsync(this.deps.baseDir, run, {
+      matches: (name) => name.startsWith('staging_'),
+      ...(minAgeMs > 0 ? { expired: (st: Stats) => st.mtimeMs <= cutoff } : {}),
+      recursive: true,
+    })
+  }
+
   /**
    * Create a new isolated account slot and prepare its filesystem home.
    */
@@ -250,17 +258,18 @@ export class PoolAdmin {
   setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source: AccountPlanTierSource = 'inferred', opts?: { allowDowngrade?: boolean }): boolean {
     const acc = this.account(id)
     if (!acc) return false
-    const now = Date.now()
     const next = resolvePlanTierMutation(acc, tier, source, opts)
-    if (source === 'acp') acc.planTierVerifiedAt = now
+    if (source === 'acp') acc.planTierVerifiedAt = Date.now()
     if (!next.changed) {
-      if (source === 'acp') this.deps.persist()
+      const pruned = pruneStarterArgonResidue(acc, this.deps.getData())
+      if (source === 'acp' || pruned) this.deps.persist()
       return true
     }
     if (next.planTier === undefined) delete acc.planTier
     else acc.planTier = next.planTier
     if (next.planTierSource === undefined) delete acc.planTierSource
     else acc.planTierSource = next.planTierSource
+    pruneStarterArgonResidue(acc, this.deps.getData())
     this.deps.persist()
     return true
   }
@@ -461,10 +470,13 @@ export class PoolAdmin {
     this.deps.persist()
   }
 
-  /** 429 model-scoped cooldowns are disabled: clear any stale bucket without locking the model. */
-  recordModelFailure(id: string, model: string, _reason: string, _serverResetTime?: string): void {
+  /** Record a 429 that belongs to ONE model's own bucket (never the family). */
+  recordModelFailure(id: string, model: string, reason: string, serverResetTime?: string): void {
     const acc = this.account(id)
-    if (acc && clearModelCooldown(acc, model)) this.deps.persist()
+    const data = this.deps.getData()
+    if (!acc) return
+    applyModelFailure(acc, model, reason, serverResetTime, data)
+    this.deps.persist()
   }
 
   /** Clear one model's cooldown after a successful call on it. */
@@ -473,15 +485,13 @@ export class PoolAdmin {
     if (acc && clearModelCooldown(acc, model)) this.deps.persist()
   }
 
-  /**
-   * 429 cooldowns are disabled: never lock the account/family in cooldown.
-   * Still rotates the active pointer to another eligible account if one exists.
-   */
-  recordFailure(id: string, family: ModelFamily, reason: string, _serverResetTime?: string): void {
+  /** Records a rate-limit / 429 error and sets cooldown for the requested model family. */
+  recordFailure(id: string, family: ModelFamily, reason: string, serverResetTime?: string): void {
     const data = this.deps.getData()
     const acc = this.account(id)
     if (!acc) return
     acc.cooldowns ??= {}
+    const now = Date.now()
     const thirdPartyErr = isThirdPartyQuotaError(reason)
     const thirdPartyRedirect = (family === 'google' || family === 'argon') && thirdPartyErr
     const effectiveFamily: ModelFamily = thirdPartyRedirect ? 'anthropic' : family
@@ -489,10 +499,13 @@ export class PoolAdmin {
       thirdPartyErr && (effectiveFamily === 'anthropic' || effectiveFamily === 'openai')
         ? (effectiveFamily === 'anthropic' ? 'openai' : 'anthropic')
         : undefined
+    const prev = effectiveFamilyCooldown(acc, effectiveFamily)
+    const failures = (prev?.consecutiveFailures ?? 0) + 1
+    const entry = { cooldownUntil: cooldownUntilFor(data, failures, reason, serverResetTime, now), reason, consecutiveFailures: failures, recordedAt: now }
+    acc.cooldowns[effectiveFamily] = entry
+    if (thirdPartyPeer) acc.cooldowns[thirdPartyPeer] = { ...entry }
     const peer = thirdPartyRedirect ? undefined : sharedArgonPeerFamily(acc, effectiveFamily)
-    delete acc.cooldowns[effectiveFamily]
-    if (thirdPartyPeer) delete acc.cooldowns[thirdPartyPeer]
-    if (peer) delete acc.cooldowns[peer]
+    if (peer) acc.cooldowns[peer] = { ...entry }
     // Only fall back to `lastActiveAccountId` for google (or folded argon).
     const owns = (fam: ModelFamily): boolean => {
       const p = data.activeAccountIds?.[fam]

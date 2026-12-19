@@ -13,18 +13,18 @@ const TRANSLATE_DISPLAYS = new Set(['card', 'replace'])
 
 const BOOLEAN_KEYS = new Set([
   'enabled', 'sandbox', 'askTool', 'imageTool', 'syncAccountCustomizations', 'backgroundWakeup',
-  'mcpBridge', 'mcpSchemaDoctor', 'btwEnabled', 'slashCommandsEnabled', 'tslEnabled', 'cloakSystemPrompt',
-  'respectExternalSignIn', 'macFileAuthOnly', 'auxNeutralWorkspace', 'builtInMediaPreviewOnly',
+  'mcpBridge', 'mcpSchemaDoctor', 'bootProbeEnabled', 'btwEnabled', 'slashCommandsEnabled', 'tslEnabled', 'cloakSystemPrompt',
+  'respectExternalSignIn', 'macFileAuthOnly', 'auxNeutralWorkspace', 'builtInMediaPreviewOnly', 'enhanceMediaLinks',
   'autoWarmup', 'autoTranslate', 'translateSkipSameModel', 'translateBindConversation',
   'showHeaderBadge', 'showTranslateAction', 'showOrchestration', 'nativeSubagents', 'poolWideCatalog',
-  'reapStrayAcp', 'agyReaper', 'mcpUseHostToolPolicy', 'useG1Credits',
+  'reapStrayAcp', 'agyReaper', 'mcpUseHostToolPolicy', 'useG1Credits', 'lowQuotaCooldown',
 ])
 
 const STRING_KEYS = new Set([
   'agent', 'defaultModel', 'workspaceRoot', 'warmupTimezone',
   'orchestratorPlannerModel', 'orchestratorExecutorModel',
   'translateModel', 'translateTargetLanguage',
-  'imageModel', 'imageOutputDir', 'btwModel', 'printTimeout', 'cloudCodeUrl',
+  'imageModel', 'imageOutputDir', 'btwModel', 'printTimeout', 'cloudCodeUrl', 'mcpEagerTools',
 ])
 
 const EFFORT_KEYS = new Set([
@@ -162,7 +162,7 @@ function handleConfig(services: HostServices, req: unknown, res: unknown): void 
         const body = await readBody(req)
         const key = typeof body.key === 'string' ? body.key : ''
         const allowed = [
-          'enabled', 'permissionMode', 'sandbox', 'agent', 'agySettings', 'transport', 'imageTool', 'syncAccountCustomizations', 'backgroundWakeup', 'mcpBridge', 'mcpSchemaDoctor', 'mcpBridgeScope', 'mcpConfigScope', 'mcpUseHostToolPolicy', 'mcpAlwaysLoadMaxBytes', 'btwEnabled', 'slashCommandsEnabled', 'tslEnabled',
+          'enabled', 'permissionMode', 'sandbox', 'agent', 'agySettings', 'transport', 'imageTool', 'syncAccountCustomizations', 'backgroundWakeup', 'mcpBridge', 'mcpSchemaDoctor', 'mcpBridgeScope', 'mcpConfigScope', 'mcpUseHostToolPolicy', 'mcpAlwaysLoadMaxBytes', 'mcpEagerTools', 'bootProbeEnabled', 'btwEnabled', 'slashCommandsEnabled', 'tslEnabled',
           'cloakSystemPrompt', 'respectExternalSignIn', 'macFileAuthOnly', 'auxNeutralWorkspace',
           'defaultModel', 'defaultEffort',
           'orchestratorPlannerModel', 'orchestratorPlannerEffort', 'orchestratorExecutorModel', 'orchestratorExecutorEffort',
@@ -172,9 +172,9 @@ function handleConfig(services: HostServices, req: unknown, res: unknown): void 
           'imageModel', 'imageEffort', 'imageTimeoutMs', 'imageMaxBytes', 'imageOutputDir', 'imageRetries',
           'btwModel', 'btwEffort',
           'showHeaderBadge', 'showTranslateAction', 'showOrchestration', 'nativeSubagents', 'poolWideCatalog', 'selectedModels',
-          'quotaPollIntervalMs', 'promptMaxBytes', 'builtInMediaPreviewOnly', 'scheduleReleaseSeconds', 'reapStrayAcp',
+          'quotaPollIntervalMs', 'promptMaxBytes', 'builtInMediaPreviewOnly', 'enhanceMediaLinks', 'scheduleReleaseSeconds', 'reapStrayAcp',
           'printTimeout', 'printTimeoutMs', 'agyIdleKillMs', 'agyReaper', 'cloudCodeUrl',
-          'autoCompactOverride', 'overflowContextMode', 'useG1Credits', 'authMode', 'poolFallbackOrder', 'poolSelectionPolicy', 'credentialOrder', 'geminiBaseUrl',
+          'autoCompactOverride', 'overflowContextMode', 'useG1Credits', 'lowQuotaCooldown', 'authMode', 'poolFallbackOrder', 'poolSelectionPolicy', 'credentialOrder', 'geminiBaseUrl',
         ]
         if (!allowed.includes(key)) {
           sendJson(res as RawRes, 400, { error: 'key not settable' })

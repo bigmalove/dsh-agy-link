@@ -8,17 +8,19 @@ import {
   isModelScopedQuotaTool,
   isThirdPartyQuotaError,
   isTransientBurstRateLimit,
+  looksLikeAiCreditsLow,
   looksLikeHardRateLimit,
+  looksLikePrepaidBalanceEmpty,
   looksLikeTosViolation,
   parseResetDurationMs,
   type AgyEvent,
 } from '../common/types.ts'
 import { PREFERRED_IMAGE_QUOTA_MODEL } from '../common/model-lineup.ts'
-import { modelFamilyOf, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
+import { isGeminiKeyAccountId, modelFamilyOf, sharedArgonPeerFamily, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
 import { isGeminiApiKeyCompatibleModel, type AuthMode } from '../common/routing-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
 import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
-import { unwrapMcpTool } from '../host/mirror-tool.ts'
+import { unwrapMcpTool } from './mirror/args.ts'
 import type { SubagentQuotaExhaustedInfo } from '../features/subagent/tracker.ts'
 
 export interface LiveQuotaFailoverState {
@@ -135,6 +137,37 @@ function findLiveFailoverAlternative(
   return alt
 }
 
+function recordLiveFamilyCooldown(
+  ctx: LiveQuotaContext,
+  cooled: Set<ModelFamily>,
+  targetFamily: ModelFamily,
+  raw: string,
+  resetTime: string | undefined,
+): boolean {
+  if (!ctx.account || cooled.has(targetFamily)) return false
+  if (ctx.routeTier === 'gemini_api_key' || isGeminiKeyAccountId(ctx.account.id)) {
+    if (!ctx.geminiKeys) return false
+    cooled.add(targetFamily)
+    ctx.geminiKeys.recordFailure(ctx.account.id, raw, resetTime)
+    return true
+  }
+  if (!ctx.pool) return false
+  if (ctx.routeTier === 'pool_credits') {
+    cooled.add(targetFamily)
+    const depleted = looksLikeAiCreditsLow(raw) || looksLikePrepaidBalanceEmpty(raw)
+    ctx.pool.recordCreditsFailure?.(ctx.account.id, raw, {
+      depleted, ...(resetTime ? { serverResetTime: resetTime } : {}),
+      ...(ctx.useG1Credits !== undefined ? { useG1CreditsGlobal: ctx.useG1Credits } : {}), family: targetFamily,
+    })
+    return true
+  }
+  cooled.add(targetFamily)
+  const peer = sharedArgonPeerFamily(ctx.account, targetFamily)
+  if (peer) cooled.add(peer)
+  ctx.pool.recordFailure(ctx.account.id, targetFamily, raw, resetTime)
+  return true
+}
+
 export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaController {
   const cooled = new Set<ModelFamily>()
   const cooledModels = new Set<string>()
@@ -156,15 +189,30 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
     const resetMs = info.resetMs ?? parseResetDurationMs(raw)
     const resetTime = resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined
 
+    const bareResourceExhausted = !(info.authoritativeQuota ?? isAuthoritativeQuotaError(raw))
+
     if (modelScoped) {
-      // 429 cooldowns are disabled: do not lock the model or cancel the turn.
+      const bucket = detectedModel ?? info.model ?? ''
+      const key = bucket || 'model'
+      if (!cooledModels.has(key)) {
+        cooledModels.add(key)
+        if (!bareResourceExhausted && ctx.account && ctx.pool && bucket !== '' && ctx.routeTier !== 'gemini_api_key' && !isGeminiKeyAccountId(ctx.account.id)) {
+          ctx.pool.recordModelFailure(ctx.account.id, bucket, raw, resetTime)
+        }
+        ctx.emitNotice(
+          `live-quota-model-${ctx.account?.id ?? 'none'}-${key}`,
+          `[agy] ${bucket || '当前模型'} 的额度已耗尽，仅该模型暂停，其他模型与账号不受影响。\n`,
+        )
+      }
       return
     }
 
+    const cooledNow = !bareResourceExhausted && recordLiveFamilyCooldown(ctx, cooled, targetFamily, raw, resetTime)
+
+    const cooledInLive = modelScoped ? false : (cooledNow || cooled.has(targetFamily))
     const alt = findLiveFailoverAlternative(ctx, targetFamily, Date.now())
     const isParentLoop = info.source === 'parent-retry-loop'
     const subject = isParentLoop ? '主对话' : (info.role ? `子代理 (${info.role})` : '子代理/工具')
-    const bareResourceExhausted = !(info.authoritativeQuota ?? isAuthoritativeQuotaError(raw))
 
     if (alt && !triggeredKill) {
       triggeredKill = true
@@ -174,7 +222,7 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
         errorText: raw.slice(0, 300),
         rawErrorText: raw,
         ...(resetTime === undefined ? {} : { resetTime }),
-        cooledInLive: false,
+        cooledInLive,
         source: info.source,
         bareResourceExhausted,
         ...(modelScoped ? { modelScoped: true } : {}),
@@ -188,7 +236,6 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
       )
       ctx.onTriggerKill()
     } else if (!alt && isParentLoop && !triggeredKill) {
-      // Break an infinite/stuck parent 429 retry-loop without cooling down the account.
       triggeredKill = true
       state = {
         family: targetFamily,
@@ -196,7 +243,7 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
         errorText: raw.slice(0, 300),
         rawErrorText: raw,
         ...(resetTime === undefined ? {} : { resetTime }),
-        cooledInLive: false,
+        cooledInLive,
         source: info.source,
         bareResourceExhausted,
         ...(modelScoped ? { modelScoped: true } : {}),
@@ -209,6 +256,11 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
         `[agy] ${subject}${reason}，当前无其他可用账号，已终止重试\n`,
       )
       ctx.onTriggerKill()
+    } else if (!alt) {
+      ctx.emitNotice(
+        `live-quota-none-${ctx.account?.id ?? 'none'}-${targetFamily}`,
+        `[agy] ${subject}额度耗尽，当前无其他可用账号可切换\n`,
+      )
     }
   }
 
@@ -270,9 +322,10 @@ export function createPoolQuotaHooks(pool: AccountPoolManager) {
         (quotaModel !== undefined && quotaModel.trim() !== '') ||
         isModelScopedQuotaFailure(errorText) ||
         isImageModelId(errModel)
-      if (accountId && !modelScoped) {
-        pool.advanceAccount(accountId, targetFam, model)
-        if (targetFam !== mainFam) {
+      if (accountId) {
+        if (modelScoped) pool.recordModelFailure(accountId, bucketModel, errorText, resetTime)
+        else pool.recordFailure(accountId, targetFam, errorText, resetTime)
+        if (!modelScoped && targetFam !== mainFam) {
           pool.advanceAccount(accountId, mainFam, model)
         }
       }

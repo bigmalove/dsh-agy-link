@@ -42,6 +42,12 @@ export interface DedicatedGroupSource {
   hasDedicatedGroup?: (id: string, family: ModelFamily) => boolean
   isModelSupported?: (acc: ManagedAccount, model: string) => boolean
   catalogForAccount?: (id: string) => { source?: string; models?: readonly { id: string }[] } | undefined
+  /** Whether proactive low-quota benching (5h <= 10% / weekly <= 5%) is active (default: true). */
+  isLowQuotaCooldownEnabled?: () => boolean
+}
+
+function resolveLowQuotaCooldown(pool?: DedicatedGroupSource | null, override?: boolean): boolean {
+  return override ?? pool?.isLowQuotaCooldownEnabled?.() ?? true
 }
 
 /**
@@ -57,6 +63,7 @@ export function explainIneligibility(
   now: number,
   pool?: DedicatedGroupSource | null,
   model?: string,
+  lowQuotaCooldown?: boolean,
 ): AccountIneligibilityReason | null {
   if (!acc.enabled) return 'disabled'
   if (isAccountCriticalAuth(acc)) return 'auth'
@@ -73,7 +80,15 @@ export function explainIneligibility(
       return 'unsupported'
     }
   }
-  if (isQuotaBenched(acc, family, now, model)) return 'quota'
+  const cd = effectiveFamilyCooldown(acc, family)
+  if (cd && cd.cooldownUntil > now) return 'cooldown'
+  // A model-scoped cooldown (e.g. the image model's own 429) removes the
+  // account only for THAT model — other models in the family stay usable.
+  if (model) {
+    const mcd = acc.modelCooldowns?.[baseModelSlug(model)]
+    if (mcd && mcd.cooldownUntil > now) return 'model-cooldown'
+  }
+  if (isQuotaBenched(acc, family, now, model, resolveLowQuotaCooldown(pool, lowQuotaCooldown))) return 'quota'
   return null
 }
 
@@ -124,15 +139,17 @@ export function pickEligibleAccount(
     now: number
     authStrikes?: ReadonlyMap<string, number>
     policy?: PoolSelectionPolicy
+    lowQuotaCooldown?: boolean
   },
 ): ManagedAccount | null {
   const skip = new Set(input.avoid ?? [])
+  const lqCooldown = resolveLowQuotaCooldown(pool, input.lowQuotaCooldown)
   const candidates = accounts.filter(
     (acc) =>
       !skip.has(acc.id) &&
-      explainIneligibility(acc, input.family, input.now, pool, input.model) === null &&
+      explainIneligibility(acc, input.family, input.now, pool, input.model, lqCooldown) === null &&
       (input.quotaModel === undefined || input.quotaModel === '' ||
-        isModelQuotaClear(acc, input.family, input.quotaModel, input.now)),
+        isModelQuotaClear(acc, input.family, input.quotaModel, input.now, lqCooldown)),
   )
   if (candidates.length === 0) return null
   const active = candidates.find((acc) => acc.id === input.activeId)
@@ -146,9 +163,17 @@ export function pickEligibleAccount(
  * IMAGE bucket is healthy even though the driving chat model lives in the same
  * `google` family. Family-level checks alone cannot see that.
  */
-export function isModelQuotaClear(acc: ManagedAccount, family: ModelFamily, model: string, now: number): boolean {
+export function isModelQuotaClear(
+  acc: ManagedAccount,
+  family: ModelFamily,
+  model: string,
+  now: number,
+  lowQuotaCooldown = true,
+): boolean {
   if (model.trim() === '') return true
-  return !isQuotaBenched(acc, family, now, model)
+  const mcd = acc.modelCooldowns?.[baseModelSlug(model)]
+  if (mcd && mcd.cooldownUntil > now) return false
+  return !isQuotaBenched(acc, family, now, model, lowQuotaCooldown)
 }
 
 /**
@@ -160,8 +185,9 @@ export function isAccountEligible(
   now: number,
   pool?: DedicatedGroupSource | null,
   model?: string,
+  lowQuotaCooldown?: boolean,
 ): boolean {
-  return explainIneligibility(acc, family, now, pool, model) === null
+  return explainIneligibility(acc, family, now, pool, model, lowQuotaCooldown) === null
 }
 
 /** Reset timestamps within 5m belong to the same reset cohort (avoids 1-60s clock jitter). */

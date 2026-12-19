@@ -8,7 +8,7 @@ import { preemptAgyAutoUpdate } from '../../host/auto-updater.ts'
 import { killTree } from '../../runtime/agy/process.ts'
 import { consoleOutputEncoding, makeLineDecoder } from '../../runtime/agy/console.ts'
 import { withAgyQuietEnv } from '../../runtime/agy/env.ts'
-import { awaitAuthEvidence, classifyIdentity, readAuthEmailFromLog, type AuthEvidence } from './identity.ts'
+import { assertProcessIdentity, awaitAuthEvidence, readAuthEmailFromLog, type AuthEvidence } from './identity.ts'
 import {
   describePermissionRequest,
   extractAvailableCommands,
@@ -24,6 +24,7 @@ import {
   AcpRpcError,
   applyAcpSessionConfig,
   forkAcpSession,
+  sessionFingerprint, type OpenOptions,
   restoreAcpSession,
   type AcpOpenSessionResult,
   type AcpProcessOptions,
@@ -61,9 +62,11 @@ export class AcpProcess extends EventEmitter {
   private readonly permissionDeniers = new Map<string, (toolName: string) => boolean>()
   private readonly openSessions = new Set<string>()
   private readonly closing = new ClosingSessionGuard()
+  private readonly closeRequests = new Map<string, Promise<boolean>>()
   private readonly openClaim = new SessionClaimLock()
   // Last applied mode/model/effort per session (`set_config_option` is not idempotent, #167).
   private readonly sessionConfigs = new Map<string, AcpSessionConfigState>()
+  private readonly sessionMcpFingerprints = new Map<string, string>() // MCP fingerprint per open session (#378)
   /** Advertised model ids per session (atomic `${model}-${effort}` switch). */
   private readonly sessionModels = new Map<string, Set<string>>()
   private readonly modelLabels = new Map<string, string>()
@@ -78,8 +81,6 @@ export class AcpProcess extends EventEmitter {
   private logFile: string | null = null
   /** Identity agy reported for THIS process (cached: the log line never changes). */
   private authEmail: string | null = null
-  /** The identity probe already ran for this process — never wait on it twice. */
-  private identityProbeDone = false
   private identityProbe: Promise<AuthEvidence> | null = null
   private alive = false
   /** True before spawn and once the child's OS `close` event has actually fired. */
@@ -123,6 +124,7 @@ export class AcpProcess extends EventEmitter {
     }
     return false
   }
+  get residentIds(): readonly string[] { return [...this.openSessions] }
   get sessionCount(): number { return this.openSessions.size }
   /** Tail of the process stderr (diagnostics / crash messages). */
   get stderr(): string { return this.stderrBuffer.slice(-4096) }
@@ -199,6 +201,12 @@ export class AcpProcess extends EventEmitter {
     this.alive = true
     this.exited = false
     child.stdin?.on('error', () => {})
+    let exitEmitted = false
+    const emitExit = (code: number | null, sig: NodeJS.Signals | null): void => {
+      if (exitEmitted) return
+      exitEmitted = true
+      this.emit('exit', code, sig)
+    }
 
     const outDec = makeLineDecoder(consoleOutputEncoding())
     const errDec = makeLineDecoder(consoleOutputEncoding())
@@ -218,13 +226,13 @@ export class AcpProcess extends EventEmitter {
         p.reject(err)
       }
       this.pending.clear(); this.openSessions.clear(); this.closing.clearAll()
-      this.sessionConfigs.clear(); this.sessionModels.clear(); this.modelLabels.clear(); this.sessionCurrentModels.clear()
+      this.sessionConfigs.clear(); this.sessionModels.clear(); this.modelLabels.clear(); this.sessionCurrentModels.clear(); this.sessionMcpFingerprints.clear()
       this.emit('rpc-settled', '')
-      this.emit('exit', code, sig)
+      emitExit(code, sig)
     })
     child.on('error', (err) => {
       this.alive = false
-      if (child.pid === undefined) { this.exited = true; this.emit('exit', null, null) }
+      if (child.pid === undefined) { this.exited = true; emitExit(null, null) }
       this.appendStderr(String(err))
     })
   }
@@ -426,31 +434,33 @@ export class AcpProcess extends EventEmitter {
     }
   }
 
-  async openSession(opts: {
-    cwd: string; resumeId?: string; addDirs?: readonly string[]; model?: string; effort?: string
-    mode?: PermissionMode; systemPromptAppend?: string; signal?: AbortSignal; mcpServers?: readonly AcpStdioMcpServer[]
-  }): Promise<AcpOpenSessionResult> {
+  async openSession(opts: OpenOptions): Promise<AcpOpenSessionResult> {
     if (opts.resumeId) {
       return this.openClaim.run(opts.resumeId, opts.signal, () => this.openSessionInner(opts))
     }
     return this.openSessionInner(opts)
   }
 
-  private async openSessionInner(opts: {
-    cwd: string; resumeId?: string; addDirs?: readonly string[]; model?: string; effort?: string
-    mode?: PermissionMode; systemPromptAppend?: string; signal?: AbortSignal; mcpServers?: readonly AcpStdioMcpServer[]
-  }): Promise<AcpOpenSessionResult> {
+  private async openSessionInner(opts: OpenOptions): Promise<AcpOpenSessionResult> {
     if (opts.signal?.aborted) throw new Error('ACP openSession aborted')
     await this.ensureInitialized(opts.signal)
     let sid = ''
     let status: AcpSessionOpenStatus = 'created'
     let resumeFailed = false
+    const mcpFingerprint = sessionFingerprint(opts)
     if (opts.resumeId) {
       if (this.closing.isClosing(opts.resumeId) && this.openSessions.has(opts.resumeId)) {
         throw new AcpSessionHandoffError(`ACP session ${opts.resumeId} is quarantined after an unresolved close on pid=${this.pid ?? '?'}`)
       }
-      if (this.openSessions.has(opts.resumeId)) { sid = opts.resumeId; status = 'cached' }
-      else {
+      if (this.openSessions.has(opts.resumeId) && this.sessionMcpFingerprints.get(opts.resumeId) === mcpFingerprint) {
+        sid = opts.resumeId; status = 'cached'
+      } else {
+        if (this.openSessions.has(opts.resumeId)) {
+          // A frozen catalog or directory grant changed. Confirm close before reopening.
+          const prev = this.sessionMcpFingerprints.get(opts.resumeId)
+          this.opts.log?.(`[acp] MCP config changed for session ${opts.resumeId} (fingerprint ${prev?.slice(0, 12) ?? 'unknown'} -> ${mcpFingerprint.slice(0, 12)}) — closing cached session and reopening with the new tool catalog`)
+          if (!await this.closeSessionConfirmed(opts.resumeId, 10_000, opts.signal)) throw new AcpSessionHandoffError(`ACP session ${opts.resumeId} MCP config changed but the stale-catalog session could not be confirmed closed on pid=${this.pid ?? '?'} — refusing to reuse it`)
+        }
         const restored = await restoreAcpSession(this.sessionOpsHost(), opts.resumeId, opts.cwd, opts.addDirs, opts.signal, opts.mcpServers)
         if (restored !== null) { sid = restored.sessionId; status = restored.status }
         else resumeFailed = true
@@ -469,12 +479,20 @@ export class AcpProcess extends EventEmitter {
       if (opts.resumeId && sid !== opts.resumeId) this.rebuiltSessions.add(sid)
     }
     if (status !== 'cached') this.closing.clearTombstone(sid)
-    this.openSessions.add(sid)
+    this.openSessions.add(sid); this.sessionMcpFingerprints.set(sid, mcpFingerprint)
+    opts.onOpening?.(sid, resumeFailed)
     const reqModel = opts.model?.trim() ?? '', reqEffort = opts.effort?.trim() ?? ''
     const prevConfig = this.sessionConfigs.get(sid) ?? prefillSessionConfigFromCurrentModel(this.sessionCurrentModels.get(sid), this.sessionModels.get(sid), reqModel, reqEffort)
     const nextConfig = await applyAcpSessionConfig(this.sessionOpsHost(), sid, prevConfig, { mode: opts.mode ?? this.opts.permissionMode, model: reqModel, effort: reqEffort }, opts.signal)
     this.sessionConfigs.set(sid, nextConfig)
-    await this.assertIdentity(opts.signal)
+    const email = await assertProcessIdentity({
+      ...(this.opts.expectedEmail === undefined ? {} : { expectedEmail: this.opts.expectedEmail }),
+      ...(this.opts.expectedIsolated === true ? { expectedIsolated: true } : {}),
+      readAuthEmail: () => this.readAuthEmail(),
+      probe: () => (this.identityProbe ??= awaitAuthEvidence(this.logFile, () => this.isAlive())),
+      ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+    })
+    if (email !== null) this.authEmail = email
     return { sessionId: sid, status, resumeFailed, ...(this.observedTier !== undefined ? { planTier: this.observedTier } : {}) }
   }
 
@@ -489,7 +507,7 @@ export class AcpProcess extends EventEmitter {
     if (!this.supportsSessionFork) return null
     const forked = await forkAcpSession(this.sessionOpsHost(), opts)
     if (!forked) return null
-    this.openSessions.add(forked.sessionId)
+    this.openSessions.add(forked.sessionId); this.sessionMcpFingerprints.set(forked.sessionId, sessionFingerprint(opts))
     return { ...forked, ...(this.observedTier !== undefined ? { planTier: this.observedTier } : {}) }
   }
 
@@ -504,30 +522,6 @@ export class AcpProcess extends EventEmitter {
     if (currentModelId !== undefined) this.sessionCurrentModels.set(sid, currentModelId)
     const tier = parseAcpPlanTier(r)
     if (tier !== undefined) this.observedTier = tier
-  }
-
-  /** Gate 2: prove this process authenticated as the dispatched account. */
-  private async assertIdentity(signal?: AbortSignal): Promise<void> {
-    const expected = (this.opts.expectedEmail ?? '').trim().toLowerCase()
-    if (expected === '') return
-    if (this.authEmail !== null) return this.checkIdentity(this.authEmail, expected)
-    if (this.identityProbeDone) return
-    if (signal?.aborted) throw new Error('ACP identity probe aborted')
-    this.identityProbe ??= awaitAuthEvidence(this.logFile, () => this.isAlive()).finally(() => {
-      this.identityProbeDone = true
-    })
-    const evidence = await raceAbort(this.identityProbe, signal, 'ACP identity probe aborted')
-    // Only a DIFFERENT account in the log is actionable; an identity agy could not
-    // prove because its userinfo lookup died on the network is retried, not flagged.
-    const verdict = classifyIdentity(evidence, expected, this.opts.expectedIsolated === true)
-    if (verdict.kind === 'mismatch' || verdict.kind === 'unproven') throw new Error(verdict.message)
-    if (evidence.email === null) return
-    this.authEmail = evidence.email
-  }
-
-  private checkIdentity(actual: string, expected: string): void {
-    if (actual === expected) return
-    throw new Error(`ACP identity mismatch: agy authenticated as ${actual}, expected ${expected}`)
   }
 
   async prompt(opts: AcpPromptOptions): Promise<Record<string, unknown>> {
@@ -545,36 +539,39 @@ export class AcpProcess extends EventEmitter {
   }
 
   private clearSessionState(sessionId: string): void {
-    this.openSessions.delete(sessionId); this.sessionConfigs.delete(sessionId)
+    this.openSessions.delete(sessionId); this.sessionConfigs.delete(sessionId); this.sessionMcpFingerprints.delete(sessionId)
     this.sessionModels.delete(sessionId); this.sessionCurrentModels.delete(sessionId)
     this.rebuiltSessions.delete(sessionId); this.sessionListeners.delete(sessionId)
     this.permissionHandlers.delete(sessionId); this.permissionDeniers.delete(sessionId)
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    this.closing.markClosing(sessionId, (sid) => this.openSessions.has(sid))
-    this.clearSessionState(sessionId)
-    if (!this.isAlive()) return
-    await this.request('session/close', { sessionId }, 10_000).catch(() => undefined)
+    await this.closeSessionConfirmed(sessionId, 10_000)
   }
 
   /** Fail-closed close for ownership handoff: waits for active prompt settle and confirms `session/close`. */
   async closeSessionConfirmed(sessionId: string, timeoutMs = 3_000, signal?: AbortSignal): Promise<boolean> {
+    const existing = this.closeRequests.get(sessionId)
+    if (existing) return existing
+    this.emit('session-closing', sessionId)
     this.closing.markClosing(sessionId, (sid) => this.openSessions.has(sid))
-    return confirmSessionClose({
+    const close = confirmSessionClose({
       isAlive: () => this.isAlive(),
-      hasExited: () => this.exited,
+      hasExited: () => this.hasExited(),
       waitForExit: (ms, sig) => this.waitForExit(ms, sig),
       hasPendingPromptFor: (sid) => this.hasPendingPromptFor(sid),
       cancelSession: (sid) => this.cancelSession(sid),
       waitPromptSettled: (sid, ms, sig) => waitPromptSettledOnEmitter(this, sid, ms, sig),
       requestClose: async (sid, ms, sig) => { await this.request('session/close', { sessionId: sid }, ms, sig) },
-      clearSessionState: (sid) => this.clearSessionState(sid),
+      clearSessionState: (sid) => { this.clearSessionState(sid); this.emit('session-closed', sid) },
     }, sessionId, timeoutMs, signal)
+    this.closeRequests.set(sessionId, close)
+    try { return await close } finally { this.closeRequests.delete(sessionId) }
   }
 
   /** Graceful close: end stdin and let agy flush SQLite, then kill remainder. */
   async closeGracefully(timeoutMs: number): Promise<void> {
+    this.emit('closing')
     if (!this.isAlive()) { this.close(); return }
     try { this.child?.stdin?.end() } catch { /* ignore */ }
     const exited = await new Promise<boolean>((resolve) => {
@@ -587,11 +584,14 @@ export class AcpProcess extends EventEmitter {
   }
 
   close(): void {
+    this.emit('closing')
     this.alive = false
     const c = this.child
-    this.child = null
     this.initPromise = null
     if (!c) return
+    // Keep `child` until its close event: a late request must fail cleanly
+    // instead of respawning a replacement that the old child's close event
+    // would then wipe out.
     try { c.stdin?.end() } catch { /* ignore */ }
     killTree(c)
   }

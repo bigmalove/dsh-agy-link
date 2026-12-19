@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import { bridgeExecutePayload, type BridgeExecutePayload } from './bridge-execute-payload.ts'
-import { isStepDisposed, type BridgeStep, type StepToolSet } from './bridge-steps.ts'
+import { isStepDisposed, type BridgeStep } from './bridge-steps.ts'
 import {
   annotateDeferredRetry,
   DEFER_EXECUTE_TOOL_NAME,
@@ -16,6 +16,9 @@ import {
   abortableSleep,
   DEFAULT_PTC_CONFLICT_RETRY_DELAYS_MS,
   extractBridgeContentBlocks,
+  type BridgeImageReader,
+  hostToolSchemas,
+  type PtcToolsServiceView,
   isPtcCollapsedSchemas,
   isPtcConflictError,
   isStalePtcToolError,
@@ -25,8 +28,7 @@ import {
 } from './mcp-ptc.ts'
 import { ToolChangeHub, waitForToolChange } from './tool-change-hub.ts'
 
-export interface DispatchToolsService {
-  schemas(scope?: unknown, toolSet?: StepToolSet): Array<{ name: string; description: string; parameters: Record<string, unknown> }>
+export interface DispatchToolsService extends PtcToolsServiceView {
   execute(input: BridgeExecutePayload): Promise<unknown>
 }
 
@@ -42,10 +44,14 @@ export interface BridgeCallDispatchInput {
   res: ServerResponse
   clientSignal: AbortSignal
   toolChanges: ToolChangeHub
+  route?: string
+  grant?: () => string | undefined
+  waitForStep?: () => Promise<void>
   resolveBoundStep?: () => BridgeStep | undefined
   callRebindWaitMs: number
   ptcConflictRetryDelaysMs?: readonly number[]
   audit: (outcome: string) => void
+  readImage?: BridgeImageReader
 }
 
 /** Best-effort extraction of readable text from an execution result. */
@@ -83,27 +89,40 @@ export function settledToolResult(result: unknown, callId: string): unknown {
   return inner
 }
 
+function stillAdmitted(step: BridgeStep | undefined, { svc, agent, grant }: BridgeCallDispatchInput, target: string): boolean {
+  if (!step) return true
+  if (step.agent !== agent || step.signal.aborted) return false
+  return (!grant && !svc.getAll && !step.toolStep) || resolveStepSchemas(step, svc).some(tool => tool.name === target)
+}
+
+function staleDispatch(
+  step: BridgeStep | undefined, resolve: () => BridgeStep | undefined, name: string,
+  attempt: { err?: unknown; settled?: unknown }, text: string,
+): boolean {
+  // A clean handoff can replace the step while the old call is still valid.
+  if (!isStepDisposed(step) && !step?.signal.aborted && resolve()) return false
+  return (attempt.err !== undefined && /unknown tool/i.test(text))
+    || (name === 'run_code' && isStalePtcToolError(attempt.settled, text))
+}
+
 export async function executeBridgeToolCall(
   opts: BridgeCallDispatchInput,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const { svc, dshName, args, callId, agent, isPtc, allows, res, clientSignal, toolChanges, resolveBoundStep, callRebindWaitMs, audit } = opts
+  const { svc, dshName, args, callId, agent, isPtc, allows, res, clientSignal, toolChanges, resolveBoundStep, callRebindWaitMs, audit, readImage } = opts
   const conflictDelays = opts.ptcConflictRetryDelaysMs ?? DEFAULT_PTC_CONFLICT_RETRY_DELAYS_MS
   let step = opts.initialStep
 
   const currentExecSignal = (): AbortSignal =>
     step ? AbortSignal.any([clientSignal, step.signal]) : clientSignal
 
-  const refreshStepForCall = async (): Promise<boolean> => {
+  const revoked = () => opts.grant !== undefined && !opts.grant()
+  const waitForStep = opts.waitForStep ?? (() => waitForToolChange(toolChanges, res, callRebindWaitMs, opts.route))
+
+  const refreshStepForCall = (): boolean => {
     if (!resolveBoundStep) return true
-    if (step && !step.signal.aborted && !isStepDisposed(step)) return true
-    const immediate = resolveBoundStep()
-    if (immediate && !immediate.signal.aborted && !isStepDisposed(immediate)) {
-      step = immediate
-      return true
-    }
-    await waitForToolChange(toolChanges, res, callRebindWaitMs)
+    if (!opts.grant && step && !svc.getAll && !step.toolStep && !step.signal.aborted && !isStepDisposed(step)) return true
     step = resolveBoundStep()
-    return Boolean(step)
+    return Boolean(step && !step.signal.aborted && !isStepDisposed(step))
   }
 
   const runDispatch = async (
@@ -121,7 +140,12 @@ export async function executeBridgeToolCall(
       // (issue #304).
       const attemptCallId = attemptIdx === 0 ? cid : 'agy-mcp-' + randomUUID()
       attemptIdx += 1
-      if (!(await refreshStepForCall())) {
+      if (!refreshStepForCall()) {
+        if (revoked()) return { stepUnavailable: true }
+        await waitForStep()
+        if (!refreshStepForCall()) return { stepUnavailable: true }
+      }
+      if (!allows(dshName) || !allows(targetName) || !stillAdmitted(step, opts, targetName)) {
         return { err: new Error('tool unavailable for this session step'), stepUnavailable: true }
       }
       const call = resolveBridgeCallTarget(step, targetName, targetArgs)
@@ -155,26 +179,23 @@ export async function executeBridgeToolCall(
         && !clientSignal.aborted
         && conflictIdx < conflictDelays.length
       ) {
+        if (revoked()) return { stepUnavailable: true }
         const delayMs = conflictDelays[conflictIdx++] ?? 0
         audit(`ptc-conflict: retry ${conflictIdx}/${conflictDelays.length}`)
         await abortableSleep(delayMs, clientSignal)
         continue
       }
-      const stepStale = resolveBoundStep !== undefined
-        && (isStepDisposed(step) || Boolean(step?.signal.aborted) || resolveBoundStep() === undefined)
-      const staleError = stepStale && (
-        (attempt.err !== undefined && /unknown tool/i.test(errText))
-        || (call.name === 'run_code' && isStalePtcToolError(attempt.settled, errText))
-      )
-      if (!retriedStale && staleError && !clientSignal.aborted && resolveBoundStep !== undefined) {
+      if (!retriedStale && !clientSignal.aborted && resolveBoundStep && staleDispatch(step, resolveBoundStep, call.name, attempt, errText)) {
         retriedStale = true
         const next = resolveBoundStep()
         if (next && next !== step && !next.signal.aborted && !isStepDisposed(next)) {
           step = next
         } else {
-          await waitForToolChange(toolChanges, res, callRebindWaitMs)
+          if (revoked()) return { stepUnavailable: true }
+          await waitForStep()
           step = resolveBoundStep()
         }
+        if (revoked()) return { stepUnavailable: true }
         if (step) continue
       }
       return attempt
@@ -206,7 +227,7 @@ export async function executeBridgeToolCall(
     const deferArgs = isDeferredToolSignal(failSignal, failText) && !currentExecSignal().aborted
       ? resolveDeferActivationArgs({
           targetToolName: dshName,
-          admittedSchemas: step ? resolveStepSchemas(step, svc) : svc.schemas(agent),
+          admittedSchemas: step ? resolveStepSchemas(step, svc) : hostToolSchemas(svc, agent),
           allows,
         })
       : null
@@ -234,7 +255,7 @@ export async function executeBridgeToolCall(
         return { status: 422, body: { ok: false, error: retryErr } }
       }
       audit('deferred-retried caller=' + (agent === undefined ? 'none' : 'agent'))
-      const rawContent = extractBridgeContentBlocks(retried.settled)
+      const rawContent = await extractBridgeContentBlocks(retried.settled, readImage)
       const annotated = annotateDeferredRetry(resultText(retried.settled), rawContent, dshName)
       return {
         status: 200,
@@ -251,7 +272,7 @@ export async function executeBridgeToolCall(
   }
 
   audit('ok caller=' + (agent === undefined ? 'none' : 'agent'))
-  const content = extractBridgeContentBlocks(first.settled)
+  const content = await extractBridgeContentBlocks(first.settled, readImage)
   return {
     status: 200,
     body: {

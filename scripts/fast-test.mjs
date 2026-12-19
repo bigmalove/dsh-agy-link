@@ -15,6 +15,22 @@ const ROOT = resolve(import.meta.dirname, '..')
 const TEST_DIR = join(ROOT, 'test')
 
 const COMPONENT_TEST_MAP = {
+  // Repository gates: editing a gate script or one of its ceilings must re-run
+  // the gate self-tests (real tree green, every rule red on a throwaway tree).
+  'scripts/check-architecture.mjs': ['test/integration/lint-ratchets.test.ts'],
+  'scripts/check-budgets.mjs': ['test/integration/lint-ratchets.test.ts'],
+  'scripts/check-hygiene.mjs': ['test/integration/lint-ratchets.test.ts'],
+  'scripts/arch-ratchet.json': ['test/integration/lint-ratchets.test.ts'],
+  'scripts/budgets-allowlist.json': ['test/integration/lint-ratchets.test.ts'],
+  'scripts/hygiene-allowlist.json': ['test/integration/lint-ratchets.test.ts'],
+  // Upstream refusals (TOS / VALIDATION_REQUIRED) have one home; every alias
+  // must keep answering the same way for every consumer.
+  'src/common/upstream-refusal.ts': ['test/common/upstream-refusal.test.ts'],
+  'src/common/pool-health.ts': ['test/common/upstream-refusal.test.ts', 'test/host/auth-flag.test.ts', 'test/host/auth-jitter.test.ts', 'test/domain/phase1-pool-quota-warmup-catalog.test.ts'],
+  'src/common/types/diagnostics.ts': ['test/common/upstream-refusal.test.ts', 'test/common/rate-limit-classify.test.ts', 'test/common/failure-log-tail.test.ts'],
+  'src/common/types/failures.ts': ['test/common/upstream-refusal.test.ts', 'test/common/rate-limit-classify.test.ts', 'test/host/auth-jitter.test.ts'],
+  'src/features/warmup/policy.ts': ['test/common/upstream-refusal.test.ts', 'test/features/warmup/warmup.test.ts'],
+  'src/features/warmup/probe.ts': ['test/common/upstream-refusal.test.ts', 'test/features/warmup/warmup.test.ts'],
   'src/index.ts': ['test/integration/lifecycle.test.ts', 'test/host/services.test.ts'],
   'src/host/services.ts': ['test/host/services.test.ts', 'test/host/config-cache.test.ts', 'test/transport/http-contract-*.test.ts'],
   'src/host/adapter.ts': ['test/provider/adapter-*.test.ts', 'test/host/session-view.test.ts'],
@@ -38,7 +54,8 @@ const COMPONENT_TEST_MAP = {
   'src/provider/stale-model-bindings.ts': ['test/provider/model-switch-stale-bindings.test.ts'],
   'src/provider/live-last-request.ts': ['test/provider/review-prompt-truncation.test.ts'],
   'src/provider/prompt-budget.ts': ['test/provider/prompt-budget.test.ts'],
-  'src/host/models.ts': ['test/host/models.test.ts', 'test/domain/model-support-ineligibility.test.ts'],
+  'src/host/models.ts': ['test/host/models.test.ts', 'test/domain/models/catalog-merge.test.ts', 'test/domain/model-support-ineligibility.test.ts'],
+  'src/domain/models/catalog-merge.ts': ['test/domain/models/catalog-merge.test.ts', 'test/host/models.test.ts'],
   'src/host/quota.ts': ['test/features/quota/quota-*.test.ts', 'test/domain/domain-quota.test.ts'],
   'src/host/pool.ts': ['test/domain/pool.test.ts', 'test/host/pool-auth.test.ts'],
   'src/host/pool-auth.ts': ['test/host/pool-auth.test.ts', 'test/transport/http-contract-*.test.ts'],
@@ -53,7 +70,10 @@ const COMPONENT_TEST_MAP = {
   'src/host/agy-acp-tier.ts': ['test/features/acp/acp-plan-tier.test.ts', 'test/features/quota/quota-cli-usage.test.ts'],
   'src/common/plan-tier.ts': ['test/domain/plan-tier-and-duplicates.test.ts', 'test/domain/plan-override.test.ts', 'test/features/quota/quota-weekly-window-filing.test.ts', 'test/integration/slice3-ssh-tier-143-145-152.test.ts', 'test/features/acp/acp-plan-tier.test.ts'],
   'src/host/parser.ts': ['test/host/parser.test.ts', 'test/provider/mapper.test.ts'],
-  'src/host/mcp-bridge.ts': ['test/host/mcp-bridge-registry-and-agent.test.ts', 'test/host/mcp-ready-disposal.test.ts', 'test/host/mcp-bridge-call-id.test.ts', 'test/host/mcp-bridge-call-rebind.test.ts', 'test/host/user-questions-bridge.test.ts'],
+  'src/host/mcp-bridge.ts': ['test/host/mcp-bridge-registry-and-agent.test.ts', 'test/host/mcp-config-restore-retry-379.test.ts', 'test/host/mcp-ready-disposal.test.ts', 'test/host/mcp-bridge-call-id.test.ts', 'test/host/mcp-bridge-call-rebind.test.ts', 'test/host/user-questions-bridge.test.ts'],
+  'src/host/mcp-registry.ts': ['test/host/mcp-config-restore-retry-379.test.ts', 'test/host/mcp-bridge-registry-and-agent.test.ts', 'test/host/mcp-sanitize-doctor.test.ts'],
+  'src/host/mcp-registry-prune.ts': ['test/host/mcp-config-restore-retry-379.test.ts', 'test/host/mcp-bridge-prune.test.ts'],
+  'src/common/json-config-file.ts': ['test/host/mcp-config-restore-retry-379.test.ts', 'test/features/ecosystem/mcp-config-sync-unreadable-379.test.ts'],
   'src/host/mcp-bridge-dispatch.ts': ['test/host/mcp-bridge-registry-and-agent.test.ts', 'test/host/mcp-bridge-call-rebind.test.ts'],
   'src/host/mcp-ptc.ts': ['test/host/mcp-ptc.test.ts', 'test/host/mcp-bridge-call-rebind.test.ts'],
   'src/host/bridge-steps.ts': ['test/host/mcp-bridge-registry-and-agent.test.ts', 'test/host/mcp-bridge-call-rebind.test.ts'],
@@ -106,7 +126,7 @@ const PREFIX_TEST_MAP = [
   ['src/features/translation/', ['test/features/translation/translate.test.ts']],
   ['src/features/btw/', ['test/features/btw/btw.test.ts']],
   ['src/features/image/', ['test/features/image/image.test.ts', 'test/features/image/image-cli.test.ts']],
-  ['src/features/ecosystem/', ['test/features/ecosystem/ecosystem.test.ts', 'test/transport/http-contract-*.test.ts']],
+  ['src/features/ecosystem/', ['test/features/ecosystem/ecosystem.test.ts', 'test/features/ecosystem/mcp-config-sync-unreadable-379.test.ts', 'test/transport/http-contract-*.test.ts']],
   ['src/features/subagent/', ['test/features/subagent/subagent-tracker.test.ts', 'test/features/acp/acp-early-binding-and-bg-wait.test.ts']],
   ['src/features/acp/', ['test/features/acp/*.test.ts', 'test/host/host-branches.test.ts']],
   ['src/features/background/', ['test/features/background/*.test.ts', 'test/features/acp/acp-async-hold-and-wakeup-race.test.ts']],
@@ -115,7 +135,7 @@ const PREFIX_TEST_MAP = [
   ['src/provider/mirror/', ['test/provider/mirror-tool.test.ts', 'test/client/run-code-view.test.ts']],
   ['src/provider/', ['test/provider/adapter-*.test.ts', 'test/provider/failure-classifier.test.ts', 'test/host/models.test.ts', 'test/host/host-branches.test.ts']],
   ['src/runtime/agy/db/', ['test/runtime/agy-db.test.ts', 'test/runtime/agy-db-extract.test.ts']],
-  ['src/runtime/agy/', ['test/runtime/cross-platform.test.ts', 'test/runtime/proxy-keychain.test.ts', 'test/features/background/background-task-hang.test.ts', 'test/runtime/updater-preempt.test.ts']],
+  ['src/runtime/agy/', ['test/runtime/cross-platform.test.ts', 'test/runtime/proxy-keychain.test.ts', 'test/features/background/background-task-hang.test.ts', 'test/runtime/updater-preempt.test.ts', 'test/runtime/agy-bin-self-heal.test.ts']],
   ['src/runtime/net/', ['test/runtime/account-env.test.ts']],
   ['src/transport/http/', ['test/transport/http-contract-*.test.ts', 'test/transport/route-guard.test.ts', 'test/transport/media-route.test.ts']],
   ['src/host/commands/', ['test/integration/commands.test.ts', 'test/host/commands-gemini-and-extras.test.ts', 'test/features/translation/tsl-command.test.ts', 'test/features/image/slash-bridge-and-image-tool.test.ts', 'test/features/ecosystem/ecosystem.test.ts']],

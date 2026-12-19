@@ -1,4 +1,5 @@
 // Session restore & mode/model/effort configuration helpers for AcpProcess.
+import { createHash } from 'node:crypto'
 import { looksLikeAuthFailure, sleepWithAbort, type PermissionMode } from '../../common/types.ts'
 import type { AccountPlanTier } from '../../common/pool-types.ts'
 
@@ -28,6 +29,57 @@ export interface AcpStdioMcpServer {
   command: string
   args: string[]
   env: Array<{ name: string; value: string }>
+}
+
+/**
+ * Stable fingerprint of the MCP server config a session was opened with
+ * (issue #378). Normalization makes equivalent configs compare equal: object
+ * key order, server list order and env entry order are all insignificant
+ * (duplicate env names resolve last-wins, as a spawned process would see
+ * them), while `args` order stays significant. `DSH_MCP_ROUTE` is excluded:
+ * it is a hot-swappable alias for the live bridge step (see
+ * `bindProcessRoute`), so a route rebind must not restart the session — the
+ * catalog behind it already refreshes via tools-changed. Only the hash is
+ * ever stored or logged; config plaintext (tokens included) never is.
+ */
+export function mcpConfigFingerprint(servers: readonly AcpStdioMcpServer[] | undefined): string {
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical)
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, v]) => [k, canonical(v)]),
+      )
+    }
+    return value
+  }
+  const normalized = (servers ?? []).map((server) => {
+    const env = new Map<string, string>()
+    for (const entry of server.env ?? []) {
+      if (entry.name !== 'DSH_MCP_ROUTE') env.set(entry.name, entry.value)
+    }
+    return canonical({ ...server, env: [...env.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) })
+  })
+  normalized.sort((a, b) => {
+    const [x, y] = [JSON.stringify(a), JSON.stringify(b)]
+    return x < y ? -1 : x > y ? 1 : 0
+  })
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex')
+}
+
+/** The server fingerprint intentionally ignores hot route aliases (#378).
+ * Directory grants are frozen at open just like the server catalog. */
+export function sessionFingerprint(opts: { cwd: string; addDirs?: readonly string[]; mcpServers?: readonly AcpStdioMcpServer[] }): string {
+  return createHash('sha256').update(JSON.stringify([
+    mcpConfigFingerprint(opts.mcpServers), opts.cwd, [...new Set(opts.addDirs)].filter(dir => dir !== opts.cwd).sort(),
+  ])).digest('hex')
+}
+
+export interface OpenOptions {
+  cwd: string; resumeId?: string; addDirs?: readonly string[]; model?: string; effort?: string
+  mode?: PermissionMode; systemPromptAppend?: string; signal?: AbortSignal; mcpServers?: readonly AcpStdioMcpServer[]
+  onOpening?: (sid: string, rebuilding: boolean) => void
 }
 
 export interface AcpOpenSessionResult {
@@ -129,7 +181,7 @@ export async function restoreAcpSession(
     }
     if (signal?.aborted) throw new Error('ACP session/load aborted')
     if (replayed === 0 && cachedReadTokens === 0) {
-      void host.closeSession(sid)
+      await host.closeSession(sid)
       return null
     }
     return { sessionId: sid, status: 'loaded' }

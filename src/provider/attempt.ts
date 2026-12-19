@@ -11,37 +11,38 @@
 // The async outcome closure lives in ./attempt-outcome.ts (it also drives the
 // credential-slot dispatch); the adapter calls runAgyAttempt from there.
 import { bindingWatermarks } from './prompt-binding.ts'
-import { LlmError, type Message } from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { AcpAsyncHoldTiming, BackgroundTurnObserver } from '../common/background-types.ts'
-import type { AgyEvent, AgyTransportMode, PluginConfig } from '../common/types.ts'
+import type { AgyEvent, PluginConfig } from '../common/types.ts'
 import type { AgyGenerateOptions } from '../common/protocol.ts'
 import { createToolWatchdog, type ToolWatchdog } from './tool-watchdog.ts'
 import { Err, isNonConsumableResultError, looksLikeTosViolation } from '../common/types.ts'
 import type { ManagedAccount, ModelFamily, RouteTier } from '../common/pool-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
 import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
-import type { PromptPlan } from './prompt.ts'
-import { confirmedPrefix, type SystemWatermarks } from './system-budget.ts'
-import type { SessionBinding, SessionStore } from '../host/sessions.ts'
+import { confirmedPrefix } from './system-budget.ts'
+import type { SessionStore } from '../host/sessions.ts'
 import { conversationsDirFor, diffConversations, snapshotConversations, type DirSnapshot } from '../host/discovery.ts'
+export { conversationsDirFor, diffConversations, snapshotConversations }
 import type { RunRecording } from '../host/recording.ts'
 import type { RunRegistry } from '../host/run-registry.ts'
 import { StreamJsonParser } from '../host/parser.ts'
-import type { RunningProcess } from '../host/runner.ts'
+export { StreamJsonParser }
+import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
 import {
   buildStreamInputLine,
-  ensureIsolatedKeychain,
   shouldUsePromptStdin,
   startAgyProcess,
   stripNulBytes,
-} from '../host/runner.ts'
+  type RunningProcess,
+} from '../runtime/agy/process.ts'
 import { agyHomeDirFor, snapshotAgyLogs, type AgyLogSnapshot } from '../host/agy-log.ts'
 import { createAttemptSlot, type AttemptSlot } from './attempt-slot.ts'
 export { createAttemptSlot, type AttemptSlot } from './attempt-slot.ts'
 import { buildAgyEnv, pickProxy } from '../runtime/net/account-env.ts'
 import { markRequestDone } from '../runtime/agy/reaper.ts'
 import type { SpawnLimiter } from './spawn-limiter.ts'
-import { resolveModelSlug, type RawModel } from '../host/models.ts'
+import { resolveModelSlug, type RawModel } from '../domain/models/parse.ts'
 import { resolveEffectiveAgySettings } from './attempt-settings.ts'
 export { orchestratorSettingsCoveredByAcp, resolveEffectiveAgySettings } from './attempt-settings.ts'
 import { warnWatermarkDrop, type RunTelemetry } from './finalize.ts'
@@ -54,29 +55,42 @@ import {
 } from './quota-failover.ts'
 import { trimToUtf8Bytes, utf8Bytes } from './prompt-text.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
+import type { AcpSessionNotice, AttemptInput } from './attempt-types.ts'
+export type {
+  AcpSessionNotice,
+  AttemptBridgeInput,
+  AttemptContextInput,
+  AttemptInput,
+  AttemptPromptInput,
+  AttemptRoutingInput,
+  AttemptRuntimeInput,
+} from './attempt-types.ts'
 
 export function brief(s: string): string {
   const flat = s.trim().replace(/\s+/g, ' ')
   return flat.length > 300 ? flat.slice(0, 300) + '...' : flat
 }
 
-/** What the attempt machinery needs from the adapter (nothing more). */
-export interface AttemptDeps {
+/**
+ * `AttemptDeps` is composed of five ROLE interfaces so a reader can ask "what
+ * does this attempt need from the host" one concern at a time. The composition
+ * is purely at the type level: object literals and every `deps.<field>` access
+ * are unchanged, and `tsc` proves the split is behaviour-neutral.
+ */
+export interface AttemptConcurrencyDeps {
   /** Shared semaphore for cross-session concurrency (ADR-12). */
   acquire: (signal?: AbortSignal) => Promise<() => void>
-  pool?: AccountPoolManager
-  geminiKeys?: GeminiKeyPoolManager
+  sharesSingleEgress: () => boolean
+  /** Per-account burst spacing throttle state (adapter-owned). */
+  lastAccountSpawnTime: Map<string, number>
+  minSpawnIntervalMs: number
+  spawnLimiter?: SpawnLimiter
+}
+
+/** Adapter-private per-session run state, injected as callbacks. */
+export interface AttemptRunStateDeps {
   runs: RunRegistry
   store: SessionStore
-  log?: (msg: string) => void
-  /** Called with each run's parser so the host can keep the last stdout ring. */
-  onParser?: (parser: StreamJsonParser) => void
-  onRun?: (info: RunTelemetry) => void
-  /** Fired after an attempt settles so the host can refresh THAT account's quota. */
-  onAccountUsed?: (accountId: string, family: ModelFamily) => void
-  /** Refresh an isolated account's token before an ACP spawn (see adapter deps). */
-  ensureFreshToken?: (account: ManagedAccount) => Promise<boolean>
-  /** Adapter-private state, injected as callbacks. */
   clearInFlightPrompt: (sessionKey: string, prompt: string) => void
   registerActiveRun: (sessionKey: string, rec: RunRecording) => void
   unregisterActiveRun: (sessionKey: string, rec: RunRecording) => void
@@ -85,21 +99,35 @@ export interface AttemptDeps {
   clearNetworkStreak: (sessionKey: string) => void
   dropFailoverBudget: (sessionKey: string) => void
   clearRateLimitFailover: (sessionKey: string) => void
-  sharesSingleEgress: () => boolean
-  /** Per-account burst spacing throttle state (adapter-owned). */
-  lastAccountSpawnTime: Map<string, number>
-  minSpawnIntervalMs: number
-  spawnLimiter?: SpawnLimiter
+}
+
+/** Account / credential resolution and the identity of the `agy` binary. */
+export interface AttemptCredentialDeps {
+  pool?: AccountPoolManager
+  geminiKeys?: GeminiKeyPoolManager
+  /** Refresh an isolated account's token before an ACP spawn (see adapter deps). */
+  ensureFreshToken?: (account: ManagedAccount) => Promise<boolean>
+  /**
+   * Rewrite the Windows credential slot with the account this attempt must run
+   * as. Host-injected: the features layer may not touch host credential code.
+   * Returns false when the slot cannot be written (non-Windows, unreadable
+   * credential), which turns an identity mismatch into a hard failure.
+   */
+  reinstallCredentialSlot?: (account: ManagedAccount) => boolean
+  /** Cached `agy --version` string (enables lock-free SSH_CONNECTION isolation on Windows agy >= 1.5). */
+  agyVersion?: () => string | null
+  /** On-demand `agy --version` probe when boot probe has not settled yet. */
+  resolveAgyVersion?: () => Promise<string | null>
+}
+
+/** The persistent-ACP transport: driver, bridge routing, approvals and notices. */
+export interface AttemptAcpDeps {
   /** Optional persistent ACP attempt driver injected by host. */
   runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
   /** Bind a persistent ACP process MCP route to the active step route for one turn. */
   bindBridgeRoute?: (processRoute: string, stepRoute: string) => () => void
   /** Feed live models advertised by ACP session open responses into ModelCatalog. */
   onAcpModels?: (models: readonly (string | RawModel)[], accountId?: string) => void
-  /** Cached `agy --version` string (enables lock-free SSH_CONNECTION isolation on Windows agy >= 1.5). */
-  agyVersion?: () => string | null
-  /** On-demand `agy --version` probe when boot probe has not settled yet. */
-  resolveAgyVersion?: () => Promise<string | null>
   /** Cross-turn background wake observer (tracks schedule timers & background tasks). */
   backgroundObserver?: BackgroundTurnObserver
   /** Optional timing overrides for ACP in-turn async continuation hold (tests). */
@@ -117,13 +145,6 @@ export interface AttemptDeps {
    * over a sentence the user already has on screen.
    */
   noteAcpReport?: (sessionKey: string, text: string, seq: number) => void
-  /**
-   * Rewrite the Windows credential slot with the account this attempt must run
-   * as. Host-injected: the features layer may not touch host credential code.
-   * Returns false when the slot cannot be written (non-Windows, unreadable
-   * credential), which turns an identity mismatch into a hard failure.
-   */
-  reinstallCredentialSlot?: (account: ManagedAccount) => boolean
   /** True for a call relayed to the live DSH executor for authorization. */
   hostOwnsMcpApproval?: (name: string) => boolean
   /** Bridge ACP permission prompts to DSH's interactive approval service. */
@@ -140,70 +161,18 @@ export interface AttemptDeps {
   subscribeHumanSteer?: (sessionKey: string, onSteer: () => void) => () => void
 }
 
-/** One user-visible ACP channel notice. */
-export interface AcpSessionNotice {
-  /**
-   * acp-reset: the persisted session vanished and was rebuilt from a digest.
-   * acp-drain-aborted: a background task was cut short (account switch / eviction).
-   */
-  kind: 'acp-reset' | 'acp-drain-aborted'
-  /** Markdown text shown in the conversation. */
-  text: string
+/** Observability: logging, run telemetry and the per-account quota follow-up. */
+export interface AttemptTelemetryDeps {
+  log?: (msg: string) => void
+  /** Called with each run's parser so the host can keep the last stdout ring. */
+  onParser?: (parser: StreamJsonParser) => void
+  onRun?: (info: RunTelemetry) => void
+  /** Fired after an attempt settles so the host can refresh THAT account's quota. */
+  onAccountUsed?: (accountId: string, family: ModelFamily) => void
 }
 
-/** Everything one attempt needs. Values are produced by streamAttempt. */
-export interface AttemptInput {
-  systemWatermarks?: SystemWatermarks
-  freshPromptPlan?: () => Promise<PromptPlan>
-  bridgeRoute?: string
-  /** Inject the loopback MCP bridge into this ACP session even when global `mcpBridge` is false. */
-  forceAcpMcpBridge?: boolean
-  /**
-   * This attempt runs a host-tool protocol step (chat OR an aux call that opted
-   * in with `agyEnableAuxTools`). An aux handoff run must be visible in
-   * `activeRuns` so `dispatchHostToolHandoff` can find it.
-   */
-  hostToolMode?: boolean
-  askBridge?: { url: string; token: string } | null
-  cfg: PluginConfig
-  bin: string
-  permissionMode: PluginConfig['permissionMode']
-  sessionKey: string
-  workspaceRoot: string
-  isAux: boolean
-  isBackgroundAux?: boolean
-  account: ManagedAccount | undefined
-  prompt: string
-  /** Optional pre-turn seed prompts to feed sequentially before `prompt` (chunked overflow mode). */
-  seedPrompts?: readonly string[]
-  model: string
-  activeModel: string
-  effort: string | undefined
-  addDirs: readonly string[]
-  persistBinding: boolean
-  binding: SessionBinding | undefined
-  messages: readonly Message[]
-  newlySentImageIds: readonly string[]
-  stagedImages?: readonly { path: string; mediaType: string }[]
-  /** Second model whose quota bucket must be clear (image: the image model). */
-  quotaModel?: string
-  /** Accounts this request must avoid (model-scoped rotation). */
-  avoidAccountIds?: readonly string[]
-  sessionAccountKey: string
-  family: ModelFamily
-  routeTier?: RouteTier
-  signal: AbortSignal | undefined
-  agyOnEvent: ((ev: AgyEvent) => void) | undefined
-  agent?: string
-  agySettings?: string
-  jsonSchema?: string
-  sandbox?: boolean
-  transport?: AgyTransportMode
-  /** Account id whose token was already pre-refreshed by the caller (avoids double refresh). */
-  tokenRefreshedFor?: string
-  /** Optional system prompt text eligible for ACP `_meta.antigravity.systemPrompt.append`. */
-  systemPromptAppend?: string
-}
+/** What the attempt machinery needs from the adapter (nothing more). */
+export type AttemptDeps = AttemptConcurrencyDeps & AttemptRunStateDeps & AttemptCredentialDeps & AttemptAcpDeps & AttemptTelemetryDeps
 
 function serializeOpt(v: string | Record<string, unknown> | undefined): string | undefined {
   if (typeof v === 'string') return v.trim() !== '' ? v.trim() : undefined
@@ -568,7 +537,8 @@ export function persistBindingOnResult(
     updatedAt: Date.now(),
     model: input.activeModel,
     ...confirmedPrefix(input.binding, finalId),
-    lastInputTokens: input.binding?.conversationId === finalId ? input.binding.lastInputTokens : undefined,
+    lastInputTokens: input.binding?.conversationId === finalId ? input.binding?.lastInputTokens : undefined,
+    ...(typeof input.binding?.lastContextOverheadTokens === 'number' ? { lastContextOverheadTokens: input.binding.lastContextOverheadTokens } : {}),
     ...(mergedImages && mergedImages.length > 0 ? { sentImageIds: mergedImages } : {}),
     ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
   })

@@ -1,7 +1,8 @@
-import { bridgeAllows, projectBridgeTools } from '../common/bridge-tools.ts'
+import { projectStepTools } from '../common/bridge-tools.ts'
 import { buildForcedToolChoiceHint, needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
 import { lastHistoryIndex } from './history-boundary.ts'
+import { transferReceipt } from './context-transfer-file.ts'
 // Prompt assembly (ADR-7): turn DSH messages into the single agy prompt for
 // this hop (trailing user/tool selection, binding lookup/invalidation, history
 // digest delivery, image staging, and final prompt branches).
@@ -13,8 +14,9 @@ import { resolvePromptBinding, type PromptPlanDeps } from './prompt-binding.ts'
 export type { ActiveRunView, PromptPlanDeps } from './prompt-binding.ts'
 import { protectTrailingRequest } from './live-last-request.ts'
 import { splitDigestForChunkedSeeding } from './chunked-seed.ts'
+import { estimatePromptTokens } from '../common/token-estimate.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
-import { lineageBindingKey, type SessionBinding } from '../host/sessions.ts'
+import { lineageBindingKey, type SessionBinding } from '../common/session-binding.ts'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { CallContext } from './call-context.ts'
 import { buildCompactionPrompt } from './compaction-prompt.ts'
@@ -25,10 +27,12 @@ import { plannedWatermarks, systemDelta, systemPrefix, type SystemWatermarks } f
 import { deliverSystemPrompt } from './system-delivery.ts'
 import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-slash.ts'
 import type { PurposePolicy } from './purpose-policy.ts'
+import { currentTurnHumanMessages } from './prompt-identity.ts'
 import {
   buildDigest,
   type DigestBudget,
   isForeignAssistant,
+  isSkillCatalog,
   isSyntheticHarnessMessage,
   isToolResultMessage,
   latestUserMessageAny,
@@ -40,6 +44,7 @@ import {
 
 export interface PromptPlanInput {
   bridgeServer?: string
+  routingTools?: AgyGenerateOptions['tools']
   options: AgyGenerateOptions
   cfg: PluginConfig
   ctx: CallContext
@@ -54,7 +59,7 @@ export interface PromptPlan extends SystemWatermarks {
   prompt: string
   /** Optional pre-turn seed prompts to feed sequentially before `prompt` (chunked overflow mode). */
   seedPrompts?: string[]
-  /** Roots added because the prompt staged images (mirrors the old stagedDirs). */
+  /** Directories needed to read staged context and media. */
   stagedDirs: string[]
   /** Final --add-dir list (workspace root + stagedDirs, deduped). */
   addDirs: string[]
@@ -78,16 +83,25 @@ const AGY_BUILTIN_TOOLS = new Set([
   'manage_task', 'update_steps', 'update_focus', 'search_web', 'read_url_content', 'generate_image',
 ])
 
-function bridgeRouting(server: string, tools: NonNullable<AgyGenerateOptions['tools']>, cfg: PluginConfig): string {
-  const exposed = projectBridgeTools(tools, bridgeAllows(cfg.mcpBridgeScope, cfg.mcpToolAllowlist))
-  if (!exposed.length) return ''
+function bridgeRouting({ bridgeServer: server, routingTools, cfg, options, ctx }: PromptPlanInput) {
+  const exposed = projectStepTools(cfg, server, options.tools ?? [], {
+    transport: options.agyTransport ?? cfg.transport, lease: routingTools, aux: ctx.isAux,
+  })
+  if (!exposed.length) return
   const colliding = exposed.filter(({ tool, name }) => AGY_BUILTIN_TOOLS.has(tool.name) || AGY_BUILTIN_TOOLS.has(name))
-  let hint = `For this DSH session, use the tools exposed on MCP server ${server}. Use its advertised tool names and schemas for the current step. If a DSH tool is unavailable or its permission is denied, report it. Do not retry a denied call or route it through another tool. Do not read MCP configuration files to discover tools.`
+  const names = exposed.map(t => t.name).join(', ')
+  // Bound the hint for large registries. The server's actual catalog remains authoritative.
+  const listed = names.length <= 640 ? names : 'the operations listed by this server'
+  const scope = cfg.mcpBridgeScope === 'all' && !cfg.mcpToolAllowlist.trim() ? ' in workspace and DSH tasks' : ''
+  let hint = `Only for ${listed}${scope} always use MCP server ${server} with its advertised tool names and schemas.`
+  if (cfg.mcpBridgeScope === 'host-only') hint += ' Use native AGY workspace readers where permitted.'
+  hint += ' Respect plan limits. Report missing tools or denials. Never bypass restrictions or read MCP config files.'
   if (colliding.length) {
     const labels = colliding.map(({ tool, name }) => tool.name === name ? name : `${tool.name} (MCP name ${name})`)
-    hint += ` For ${labels.join(', ')}, you MUST use MCP server ${server} in this DSH session. Never call AGY's same-named built-in tools for these operations.`
+    hint += ` For workspace operations with ${labels.join(', ')}, you MUST use MCP server ${server}. Never call AGY's same-named built-in tools for these operations.`
   }
-  return hint + '\n\n'
+  hint += ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
+  return { hint: hint + '\n\n', skill: exposed.some(({ tool }) => tool.name === 'skill') }
 }
 
 type DigestMode = 'none' | 'first' | 'foreign'
@@ -106,21 +120,30 @@ function resolveOverflowMode(options: AgyGenerateOptions, cfg: PluginConfig): Ef
 function prepareRoutingAndSystem(
   input: PromptPlanInput,
   bindingForDelta: SessionBinding | undefined,
-): { routing: string; delta: ReturnType<typeof systemDelta> | undefined; reservedSystemBytes: number } {
+): {
+  routing: string
+  delta: ReturnType<typeof systemDelta> | undefined
+  makeDelta: (previous?: SessionBinding) => ReturnType<typeof systemDelta>
+  reservedSystemBytes: number
+} {
   const { options, cfg, ctx } = input
   const { isAux } = ctx
   const hostToolMode = needsHostToolProtocol(options, isAux)
-  const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
+  const bridge = bridgeRouting(input)
   const toolChoiceHint = !isAux || hostToolMode ? buildForcedToolChoiceHint(options, input.bridgeServer, cfg) : ''
   const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
-  const routing = bridgeHint + toolChoiceHint + subagentHint
+  const routing = (bridge?.hint ?? '') + toolChoiceHint + subagentHint
   const forward = ((cfg.forwardSystemPrompt || hostToolMode) && (!isAux || hostToolMode)) || ctx.isReview || ctx.isTitle
     || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
     || (options.agyPreserveCompactionPrompt === true && typeof options.system === 'string' && options.system.trim() !== '')
-  const delta = forward ? systemDelta(options.system, options.messages, cfg.cloakSystemPrompt, !isAux, bindingForDelta) : undefined
+  const skillCatalog = !isAux && bridge?.skill ? options.messages.findLast(isSkillCatalog) : undefined
+  const makeDelta = (previous?: SessionBinding) => systemDelta(
+    forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog,
+  )
+  const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
   const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
   const reservedSystemBytes = utf8Bytes(routing) + utf8Bytes(prefix) + (prefix !== '' ? 4 : 0)
-  return { routing, delta, reservedSystemBytes }
+  return { routing, delta, makeDelta, reservedSystemBytes }
 }
 
 /** Index of the last assistant message plus the user/tool messages after it. */
@@ -148,6 +171,14 @@ function resolveAddDirs(workspaceRoot: string, stagedDirs: string[], neutralAuxW
   return stagedDirs.includes(workspaceRoot) ? stagedDirs : [workspaceRoot, ...stagedDirs]
 }
 
+/** Never reuse a mounted prefix across a root switch. Expired legacy
+ * receipts authorize no directory: refresh archives silently as before. */
+async function prefixBinding(bound: SessionBinding | undefined, sessionKey: string) {
+  if (!bound?.prefixFilesExpireAt) return bound
+  if (!bound.prefixDirectoryHash) return bound.prefixFilesExpireAt > Date.now() ? undefined : bound
+  return bound.prefixDirectoryHash === await transferReceipt(sessionKey) ? bound : undefined
+}
+
 /**
  * Assemble everything needed to spawn one agy call for this hop. The adapter
  * calls this once; nothing here touches process state or account selection.
@@ -157,15 +188,9 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   const { isAux, isTranslateSession, translateSession, sessionKey, isImage, workspaceRoot, neutralAuxWorkspace } = ctx
   const messages = options.messages
   const { lastAssistantIdx, trailingUser } = trailingSpanOf(messages)
-  // A declared lineage/branch label gets its OWN conversation binding keyed
-  // `<sessionId>#lin:<label>` while `sessionKey` stays the real host session id
-  // (agents.get / sessions.get / BridgeSteps / activeRuns all keep resolving it).
   const lineage = typeof options.agySessionLineage === 'string' ? options.agySessionLineage.trim() : ''
-  const bindingKey = isTranslateSession && sessionKey !== ''
-    ? `${sessionKey}#tsl`
-    : !isTranslateSession && lineage !== '' && sessionKey !== ''
-      ? lineageBindingKey(sessionKey, lineage)
-      : sessionKey
+  const bindingKey = isTranslateSession && sessionKey !== '' ? `${sessionKey}#tsl`
+    : !isTranslateSession && lineage !== '' && sessionKey !== '' ? lineageBindingKey(sessionKey, lineage) : sessionKey
   let persistBinding = policy.persistBinding(isTranslateSession)
   const sessionAccountKey = account ? `${bindingKey}:${account.id}` : bindingKey
   const currentModel = activeModel === '' ? cfg.defaultModel : activeModel
@@ -184,11 +209,16 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   if (resolvedBinding.foreignOneShot === true) persistBinding = false
   const stagedDirs: string[] = []
   const overflowMode = resolveOverflowMode(options, cfg)
-  const bindingForDelta = persistBinding ? binding : undefined
-  const { routing, delta, reservedSystemBytes } = prepareRoutingAndSystem(input, bindingForDelta)
+  const bound = persistBinding ? binding : undefined
+  const bindingForDelta = isAux ? bound : await prefixBinding(bound, sessionKey)
+  const { routing, delta, makeDelta, reservedSystemBytes } = prepareRoutingAndSystem(input, bindingForDelta)
   const branch = buildBranchPrompt({
     options, cfg, ctx, translateSession, isTranslateSession, isImage, binding, lastAssistantIdx, messages,
   })
+  const catalogTail = trailingUser.some(isSkillCatalog) && trailingUser.every(isSyntheticHarnessMessage)
+  if (catalogTail && !isImage && !isAux && deps.getActiveRun(sessionKey)?.isSettled !== false) {
+    throw new LlmError('request carries no user text or images to forward to agy', Err.AGY_ERROR)
+  }
   let prompt = branch.prompt
   const leadingSlash = !isAux && !isImage && !isTranslateSession ? extractLeadingAgySlash(prompt) : null
   if (leadingSlash) prompt = leadingSlash.rest
@@ -211,40 +241,42 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
 
   const newlySentImageIds: string[] = [...historicalStagedIds]
   const stagedImages: Array<{ path: string; mediaType: string }> = []
+  let liveMedia = false
   if (!isAux) {
     const staged = await stageLivePromptMedia({
       cfg, sessionKey, messages, trailingUser, lastAssistantIdx, binding,
       coveredHistory, extraSentIds: historicalStagedIds, prompt,
       ...(deps.readImage ? { readImage: deps.readImage } : {}),
     })
+    liveMedia = staged.prompt !== prompt
     prompt = staged.prompt
     if (staged.stagedDir !== null && !stagedDirs.includes(staged.stagedDir)) stagedDirs.push(staged.stagedDir)
     newlySentImageIds.push(...staged.stagedIds)
     stagedImages.push(...staged.stagedImages)
+  }
+  if (!branch.prompt.trim() && !liveMedia) {
+    throw new LlmError(isAux ? 'request carries no user text to forward to agy' : 'request carries no user text or images to forward to agy', Err.AGY_ERROR)
   }
   const maxBytes = promptBudgetBytes(cfg)
   const inlineSystemDelivery = overflowMode === 'inline' || overflowMode === 'chunked'
   if (delta && !isAux) {
     const prefixExpired = Boolean(bindingForDelta?.prefixFilesExpireAt && bindingForDelta.prefixFilesExpireAt <= Date.now())
     delta.nextPrefixFilesExpireAt = prefixExpired ? undefined : bindingForDelta?.prefixFilesExpireAt
-    const refreshDelta = prefixExpired
-      ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, undefined)
-      : undefined
+    const refreshDelta = prefixExpired ? makeDelta() : undefined
     const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages) : undefined
     const delivered = await deliverSystemPrompt(
       delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta,
       inlineSystemDelivery,
     )
     prompt = delivered.prompt
+    delta.nextSnapshotHashes = delivered.nextSnapshotHashes
     delta.nextPrefixFilesExpireAt = delivered.expiresAt
+    if (delivered.expiresAt) delta.nextPrefixDirectoryHash = await transferReceipt(sessionKey)
   } else {
     const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
     prompt = routing + [prefix, prompt].filter(Boolean).join('\n\n')
   }
   if (leadingSlash) prompt = formatWithLeadingAgySlash({ ...leadingSlash, rest: '' }, prompt)
-  if (prompt.trim() === '') {
-    throw new LlmError(isAux ? 'request carries no user text to forward to agy' : 'request carries no user text or images to forward to agy', Err.AGY_ERROR)
-  }
 
   // "Live-last" requests (no assistant anchor: DSH's auto-review, session titles)
   // carry their decisive content at the tail. Fit them to the budget here, as the
@@ -253,7 +285,10 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     prompt = protectTrailingRequest(prompt, messages, maxBytes)
   }
   if (compactionNotice && compactionNotice.afterTokens <= 0) {
-    compactionNotice.afterTokens = Math.max(100, Math.round(prompt.length / 3.5))
+    // Include the fixed system/tool context overhead measured on the previous
+    // confirmed turn; a bare prompt estimate under-reports afterTokens (#373).
+    const overhead = Math.max(0, resolvedBinding.contextOverheadTokens ?? 0)
+    compactionNotice.afterTokens = Math.max(100, estimatePromptTokens(prompt) + overhead)
   }
   const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
   return {
@@ -292,7 +327,7 @@ function buildBranchPrompt(input: BranchPromptInput): { prompt: string; digest: 
     // The persona (role, the DSH session id, where its history lives and how to
     // read it) travels with the FIRST message only. Once agy owns the
     // conversation, every later translation is just the source text.
-    const lastMessage = messages[messages.length - 1] ?? messages[0]
+    const lastMessage = messages.findLast(m => !isSkillCatalog(m))
     const text = translateSession !== null && translateSession.text !== ''
       ? translateSession.text
       : lastMessage === undefined ? '' : textOf(lastMessage)
@@ -312,13 +347,14 @@ function buildBranchPrompt(input: BranchPromptInput): { prompt: string; digest: 
     }
   }
 
-  return { prompt: buildChatPromptText({ binding, lastAssistantIdx, messages }), digest: binding === undefined ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign' }
+  return { prompt: buildChatPromptText({ binding, lastAssistantIdx, messages, isAux: ctx.isAux }), digest: binding === undefined ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign' }
 }
 
 interface ChatPromptInput {
   binding: SessionBinding | undefined
   lastAssistantIdx: number
   messages: readonly Message[]
+  isAux: boolean
 }
 
 /**
@@ -333,7 +369,7 @@ interface ChatPromptInput {
  * watermark so an aborted/interrupted prior message is not dragged in.
  */
 function buildChatPromptText(input: ChatPromptInput): string {
-  const { binding, lastAssistantIdx, messages } = input
+  const { binding, lastAssistantIdx, messages, isAux } = input
   const trailingStart = binding !== undefined
     ? Math.max(Math.min(binding.lastMessageCount, messages.length), lastAssistantIdx + 1)
     : lastAssistantIdx + 1
@@ -347,7 +383,17 @@ function buildChatPromptText(input: ChatPromptInput): string {
 
   // Real task first; the any-message fallback only fires when the sniffing
   // filtered out every user message (a pasted reminder block IS the task).
-  const taskText = latestUserTaskText(messages) || latestUserMessageAny(messages)
+  // When an active non-aux turn already holds unresolved user requests BEFORE
+  // `trailingStart` (separated by mid-turn tool steps or an interim watermark,
+  // and NOT stopped/interrupted), keep all of them together so steering never
+  // drops earlier questions in the turn while leaving aux/linear prompts intact.
+  const turnTexts = !isAux && binding?.interrupted !== true && hasTurnHumanBefore(messages, trailingStart)
+    ? currentTurnHumanMessages(messages, 0).map(textOf).filter((t) => t.trim() !== '')
+    : []
+  const latestTask = latestUserTaskText(messages) || latestUserMessageAny(messages)
+  const taskText = turnTexts.length >= 2
+    ? formatMultiMessageTurnTask(turnTexts)
+    : latestTask
   const dropToolPayloads = binding !== undefined
   const isBridgeToolResult = (m: Message): boolean => {
     if (!isToolResultMessage(m)) return false
@@ -373,6 +419,10 @@ function buildChatPromptText(input: ChatPromptInput): string {
     // feedback) was executed by DSH, not agy — send it directly instead of repeating
     // the earlier human prompt.
     prompt = trailingJoined
+  } else if (turnTexts.length >= 2) {
+    const latest = turnTexts[turnTexts.length - 1]!
+    const extraTrailing = trailingText.filter((s) => s !== latest).join('\n\n')
+    prompt = extraTrailing === '' ? taskText : extraTrailing + '\n\n' + taskText
   } else if (taskText !== '') {
     prompt = trailingText.includes(taskText) || trailingJoined.includes(taskText)
       ? trailingJoined
@@ -386,6 +436,25 @@ function buildChatPromptText(input: ChatPromptInput): string {
     prompt = '[continue — the tool output for your last tool call is already in this conversation]'
   }
   return prompt
+}
+
+function hasTurnHumanBefore(messages: readonly Message[], trailingStart: number): boolean {
+  if (trailingStart <= 0) return false
+  const turnMsgs = currentTurnHumanMessages(messages, 0)
+  if (turnMsgs.length < 2) return false
+  const firstIdx = messages.indexOf(turnMsgs[0]!)
+  return firstIdx >= 0 && firstIdx < trailingStart
+}
+
+function formatMultiMessageTurnTask(turnTexts: readonly string[]): string {
+  const earlier = turnTexts.slice(0, -1)
+  const latest = turnTexts[turnTexts.length - 1]!
+  return [
+    '[Earlier unresolved request(s) in this same turn — keep addressing these as well:]',
+    ...earlier.map((t, idx) => (earlier.length > 1 ? `[${idx + 1}] ${t}` : t)),
+    '[Latest message from user in this turn:]',
+    latest,
+  ].join('\n\n')
 }
 
 interface DigestInput {

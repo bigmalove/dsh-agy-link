@@ -90,6 +90,22 @@ test('buildDigest never lets tool-result bulk eat the live task (issue #35)', ()
   assert.ok(d.includes('Tool result:'), 'tool results are labeled distinctly')
 })
 
+test('buildDigest neutralizes historical <compacted-summary> tags so reading context-transfer never re-arms detection', () => {
+  const msgs = [
+    {
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'cp-1' },
+      content: [{ type: 'text', text: 'Checkpoint\n<compacted-summary>\n## Checkpoint\n</compacted-summary>' }],
+    } as unknown as Message,
+    msg('assistant', 'continued work'),
+    msg('user', 'next question'),
+  ]
+  const d = buildDigest(msgs, 0, 10_000)
+  assert.ok(d.includes('[compacted-summary]'))
+  assert.ok(d.includes('[/compacted-summary]'))
+  assert.equal(/<\/?compacted-summary>/i.test(d), false)
+})
+
 // --- agy single-message ceiling (192,000 UTF-8 bytes, tail-truncated) -------
 // Measured on agy 1.4.9: a 300 KB ASCII prompt kept exactly 192,000 B and a
 // 490 KB CJK prompt kept 191,998 B; the model then answered the OLD task because
@@ -269,7 +285,7 @@ test('multimodal: stages attached images and forwards path with view_file instru
   const prompt1 = argv1[argv1.indexOf('-p') + 1] ?? ''
   assert.ok(prompt1.includes('what is this image?'))
   assert.ok(prompt1.includes('[image attached: "diagram.png"'))
-  assert.ok(prompt1.includes('Inspect it using the view_file tool'))
+  assert.match(prompt1, /AGY built-in view_file for this exact file only, never DSH MCP/)
   assert.ok(argv1.includes('--add-dir'))
 
   // 2. Image only (no text)
@@ -293,7 +309,7 @@ test('multimodal: stages attached images and forwards path with view_file instru
   const argv2 = JSON.parse(readFileSync(argsFile, 'utf8')) as string[]
   const prompt2 = argv2[argv2.indexOf('-p') + 1] ?? ''
   assert.ok(prompt2.includes('[image attached: "img_test_2"'))
-  assert.ok(prompt2.includes('[Please inspect the attached image(s) using view_file and assist the user.]'))
+  assert.match(prompt2, /Inspect the staged attachments using their indicated AGY built-in readers/)
 })
 
 // --- NUL-byte hardening -----------------------------------------------------

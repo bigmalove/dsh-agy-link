@@ -5,6 +5,8 @@
 // and `exec.concludeTurn()` run natively, this helper appends a `host-handoff`
 // event onto the live RunRecording and gently cancels the trailing agy turn after
 // the MCP bridge returns its lightweight receipt.
+import { randomUUID } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
 import type { RunRecording } from './recording.ts'
 
 export interface HostHandoffRequest {
@@ -54,4 +56,24 @@ export function dispatchHostToolHandoff(
     timer.unref?.()
   }
   return true
+}
+
+export function tryBridgeHostHandoff(opts: {
+  step: { handoffTools?: ReadonlySet<string>; agent?: unknown } | undefined
+  dshName: string
+  args: unknown
+  req: IncomingMessage
+  onHostHandoff: ((req: HostHandoffRequest) => boolean) | undefined
+}): boolean {
+  if (!opts.step?.handoffTools?.has(opts.dshName) || !opts.onHostHandoff) return false
+  const agentSessionId = (opts.step.agent as { session?: { id?: unknown } } | undefined)?.session?.id
+  const sessionId = typeof agentSessionId === 'string' && agentSessionId !== ''
+    ? agentSessionId
+    : String(opts.req.headers['x-dsh-session'] ?? '')
+  return opts.onHostHandoff({
+    sessionId,
+    dshName: opts.dshName,
+    callId: 'agytc-bridge-handoff-' + randomUUID(),
+    args: opts.args ?? {},
+  })
 }

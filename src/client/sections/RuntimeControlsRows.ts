@@ -347,6 +347,15 @@ export function RuntimeControlsSection(props: RuntimeControlsProps): unknown {
 			loadingAction,
 			setCfg,
 		}),
+		boolRow({
+			t,
+			title: t('config.enhanceMediaLinks'),
+			desc: t('config.enhanceMediaLinksDesc'),
+			cfgKey: 'enhanceMediaLinks',
+			value: status.enhanceMediaLinks !== false,
+			loadingAction,
+			setCfg,
+		}),
 		renderAgentRow({ ...props, draft: agentDraft, setDraft: setAgentDraft }),
 		h(AddDirsRow, { ...props }),
 	);

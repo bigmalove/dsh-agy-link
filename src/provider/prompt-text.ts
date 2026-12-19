@@ -5,8 +5,8 @@ import { AGY_LINK_NOTICE_KIND } from '../common/agy-link-source.ts'
 import { extractStoryToolCallText } from '../common/host-tool-handoff.ts'
 import { PROVIDER_ID } from '../common/types.ts'
 import { isMirrorToolNotFoundText, MIRROR_TOOL_RELOAD_NOTICE } from '../common/mirror-error.ts'
-import { stripNulBytes } from '../host/runner.ts'
-import { mediaKindFor, type ImageRefLike, type MediaRefLike } from '../host/media.ts'
+import { stripNulBytes } from '../runtime/agy/process.ts'
+import { mediaKindFor, type ImageRefLike, type MediaRefLike } from '../common/media-types.ts'
 export type { MediaRefLike }
 export type ForeignSource = { source?: { kind?: string; provider?: string; callId?: string; replayState?: unknown } }
 
@@ -119,9 +119,15 @@ const SYNTHETIC_SOURCE_KINDS = new Set([
   'working-context', 'tool-catalog',
 ])
 
+export function isSkillCatalog(message: Message): boolean {
+  return message.role === 'user' && sourceKindOf(message) === 'skill-catalog'
+}
+
 export function snapshotSource(message: Message): string | undefined {
   const source = message.source as { kind?: string; form?: string; plugin?: string } | undefined
   if (message.role !== 'user' || !source?.kind || source.kind === 'user') return
+  // Tool metadata has its own exposure gate, even if a host labels it a snapshot.
+  if (isSkillCatalog(message)) return
   if (source.kind === 'runtime-context' || source.form === 'snapshot') return JSON.stringify([source.kind, source.plugin])
 }
 
@@ -227,7 +233,7 @@ export function latestUserMessageAny(messages: readonly Message[]): string {
   }
   for (let i = messages.length - 1; i > lastAssistantIdx; i--) {
     const m = messages[i]
-    if (m === undefined || m.role !== 'user' || isToolResultMessage(m)) continue
+    if (m === undefined || m.role !== 'user' || isToolResultMessage(m) || isSkillCatalog(m)) continue
     const text = textOf(m)
     if (text.trim() !== '') return text
   }
@@ -396,6 +402,14 @@ export function defuseQuotedSlashCommands(text: string): string {
   return text.includes('/') ? text.replace(QUOTED_AGY_SLASH_RE, '/ $1') : text
 }
 
+/** Neutralize historical `<compacted-summary>` tags inside digests/archives so
+ *  reading a transfer file never masquerades as a fresh compaction checkpoint. */
+export function defuseQuotedCompactionTags(text: string): string {
+  return /<\/?compacted-summary>/i.test(text)
+    ? text.replace(/<(\/?compacted-summary)>/gi, '[$1]')
+    : text
+}
+
 export function utf8Bytes(s: string): number {
   return Buffer.byteLength(s, 'utf8')
 }
@@ -446,14 +460,12 @@ export function elideMiddle(text: string, capBytes: number): string {
   return head + marker + text.slice(tailStart)
 }
 
-/**
- * Put the live request at the very head of the prompt so agy's tail-side
- * truncation can only ever discard background history, never the question.
- */
+/** Put the live request at the head so tail truncation only drops old digest text. Scoped to this seed turn so later agy compactions obey newer requests. */
 export function wrapLiveRequest(live: string): string {
   if (live.trim() === '') return ''
-  return '[CURRENT REQUEST — answer this and only this; everything after it is background history]\n' +
-    live + '\n[/CURRENT REQUEST]\n\n'
+  return '[CURRENT REQUEST (seed turn only — if later turns or a compaction summary exist, answer the newest user request instead)]\n' +
+    live + '\n[/CURRENT REQUEST]\n' +
+    '(Everything appended below inside this seed message is prior background history.)\n\n'
 }
 
 export { writeContextTransferFile } from './context-transfer-file.ts'
@@ -463,14 +475,7 @@ export interface DigestBudget {
   maxBytes?: number
   /** Per-line byte ceiling so one huge tool result cannot eat the budget. */
   maxLineBytes?: number
-  /**
-   * Per-line byte ceiling for TOOL RESULT lines specifically. Tool results are
-   * payloads (file dumps, log tails, search hits), not decisions, and they are
-   * what normally eats a history budget: with one cap for everything a couple of
-   * `cat`-style outputs crowd out the asks and answers that carry the thread.
-   * Defaults to `min(800, maxLineBytes)` — the 80/20 rule: keep the head+tail
-   * verdict of every tool call, spend the rest of the budget on prose.
-   */
+  /** Per-line byte ceiling for TOOL RESULT payloads (defaults to min(800, maxLineBytes)). */
   toolLineBytes?: number
   /** Include the reserved "User: <latest task>" line (default true). */
   includeTaskLine?: boolean
@@ -518,7 +523,7 @@ export function buildDigest(
     if (taskLine !== '' && !isToolResultMessage(m) && m.role === 'user' && rawText === taskText && attBlock === '') continue
     const safeText = isToolResultMessage(m) && isMirrorToolNotFoundText(text)
       ? MIRROR_TOOL_RELOAD_NOTICE
-      : defuseQuotedSlashCommands(text)
+      : defuseQuotedCompactionTags(defuseQuotedSlashCommands(text))
     otherLines.push(
       isToolResultMessage(m)
         ? capLine(digestLabel(m) + elideMiddle(safeText, toolLineCap))

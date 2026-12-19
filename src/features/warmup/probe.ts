@@ -9,10 +9,13 @@
 // official binary only — never a Node HTTP call, never a spoofed header.
 import type { ManagedAccount } from '../../common/pool-types.ts'
 import { extractAgyQuotaBanner, looksLikeHardRateLimit, type PluginConfig } from '../../common/types.ts'
+import { isValidationRequiredText } from '../../common/upstream-refusal.ts'
 import { acquireCredentialSlot } from '../../host/credential-slot.ts'
 import { StreamJsonParser } from '../../host/parser.ts'
 import type { AccountPoolManager } from '../../host/pool.ts'
-import { ensureIsolatedKeychain, probeProcess, resolveAgyBin } from '../../host/runner.ts'
+import { resolveAgyBinOrHeal } from '../../runtime/agy/self-heal.ts'
+import { ensureIsolatedKeychain } from '../../runtime/agy/keychain.ts'
+import { probeProcess } from '../../runtime/agy/process.ts'
 import { parseEffortUnsupported, sameModelId } from '../../provider/effort-policy.ts'
 import { supportsSshIsolation } from '../../runtime/agy/env.ts'
 import { buildAgyEnv } from '../../runtime/net/account-env.ts'
@@ -78,7 +81,7 @@ export function supportsProbeEffort(cliModel: string): boolean {
 function resolveBin(ctx: WarmupProbeContext): string | null {
   const injected = ctx.bin?.()
   if (injected) return injected
-  return resolveAgyBin(ctx.cfg())
+  return resolveAgyBinOrHeal(ctx.cfg())
 }
 
 function classifyProbe(account: ManagedAccount, ctx: WarmupProbeContext, cliModel: string, raw: CliProbeOutcome): WarmupProbeResult {
@@ -103,7 +106,7 @@ function classifyProbe(account: ManagedAccount, ctx: WarmupProbeContext, cliMode
     return { ok: false, status: 403, error: described.error, durationMs: raw.durationMs, terminal: true }
   }
 
-  if (/VALIDATION_REQUIRED|verify your account/i.test(combinedText)) {
+  if (isValidationRequiredText(combinedText)) {
     ctx.pool.markAuthRequired(account.id, described.error)
     return { ok: false, status: 403, error: described.error, durationMs: raw.durationMs, validationRequired: true }
   }

@@ -12,7 +12,6 @@ import type { ManagedAccount } from '../../../src/common/pool-types.ts'
 import type { AccountPoolManager } from '../../../src/host/pool.ts'
 import type { QuotaService } from '../../../src/host/quota.ts'
 import { defaultConfig, type PluginConfig } from '../../../src/common/types.ts'
-import { describeWarmupError } from '../../../src/features/warmup/policy.ts'
 
 const TOS_403_BODY = JSON.stringify({
   error: {
@@ -21,29 +20,6 @@ const TOS_403_BODY = JSON.stringify({
     status: 'PERMISSION_DENIED',
     details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'TOS_VIOLATION', domain: 'cloudcode-pa.googleapis.com', metadata: { uiMessage: 'true', appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9' } }],
   },
-})
-
-test('issue #112: TOS_VIOLATION (JSON or CLI warning text) is terminal and preserves appeal/validation URLs', () => {
-  const info = describeWarmupError(403, TOS_403_BODY)
-  assert.equal(info.terminal, true)
-  assert.equal(info.appealUrl, 'https://forms.gle/hGzM9MEUv2azZsrb9')
-  assert.ok(info.error.includes('TOS_VIOLATION'))
-  assert.ok(info.error.includes('https://forms.gle/hGzM9MEUv2azZsrb9'))
-
-  // CLI stream text notice shape (oh-my-pi #19343)
-  const cliTos = describeWarmupError(1, '[warning] This service has been disabled in this account for violation of Terms of Service. Appeal at https://forms.gle/abc123XYZ')
-  assert.equal(cliTos.terminal, true)
-  assert.equal(cliTos.appealUrl, 'https://forms.gle/abc123XYZ')
-
-  // VALIDATION_REQUIRED is non-terminal (never permanently bans), surfaces validation_url
-  const valBody = JSON.stringify({ error: { details: [{ reason: 'VALIDATION_REQUIRED', metadata: { validation_url: 'https://accounts.google.com/verify' } }] } })
-  const valInfo = describeWarmupError(403, valBody)
-  assert.equal(valInfo.terminal, false)
-  assert.equal(valInfo.validationUrl, 'https://accounts.google.com/verify')
-  assert.ok(valInfo.error.includes('https://accounts.google.com/verify'))
-
-  assert.equal(describeWarmupError(403, 'rate limited').terminal, false)
-  assert.equal(describeWarmupError(401, 'invalid_grant').terminal, false)
 })
 
 test('anti-ban invariant: warmup source contains ZERO direct HTTP inference / loadCodeAssist / anthropic-beta headers', () => {
@@ -334,7 +310,7 @@ test('WarmupService backs off after a failed probe instead of retrying every tic
   }
 })
 
-test('WarmupService skips quota-benched, disabled, authRequired, or empty warmupModels accounts', async () => {
+test('WarmupService skips accounts in cooldown, disabled, authRequired, or with empty warmupModels', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'warmup-guards-'))
   try {
     const probed: string[] = []
@@ -359,25 +335,7 @@ test('WarmupService skips quota-benched, disabled, authRequired, or empty warmup
     const now = Date.now()
     const baseQuot = { google: { remainingFraction: 1, weeklyFraction: 1, weeklyResetTime: new Date(now - 120_000).toISOString() } }
 
-    // 429 cooldowns no longer exist: the only "cooling" signal left is the
-    // proactive quota bench (near-empty window + future reset).
-    const cooling = await service.warmupAccount({
-      id: 'c',
-      alias: 'C',
-      dir: '',
-      enabled: true,
-      createdAt: now,
-      cooldowns: {},
-      quotas: {
-        google: {
-          remainingFraction: 0,
-          resetTime: new Date(now + 3_600_000).toISOString(),
-          weeklyFraction: 0.02,
-          weeklyResetTime: new Date(now + 48 * 3_600_000).toISOString(),
-          updatedAt: now,
-        },
-      },
-    }, { force: false })
+    const cooling = await service.warmupAccount({ id: 'c', alias: 'C', dir: '', enabled: true, createdAt: now, cooldowns: { google: { cooldownUntil: now + 60_000, reason: '429', consecutiveFailures: 1 } }, quotas: baseQuot }, { force: false })
     assert.equal(cooling[0]?.skipped, true)
 
     const disabled = await service.warmupAccount({ id: 'd', alias: 'D', dir: '', enabled: false, createdAt: now, cooldowns: {}, quotas: baseQuot })
@@ -499,23 +457,18 @@ test('WarmupService.status() tracks live progress + lastRun, retries backoff wit
     const dueReset = new Date(now + 7 * 86400 * 1000).toISOString()
     const midCycleReset = new Date(now + 3 * 86400 * 1000).toISOString()
 
-    // Account 1: google is quota-benched (429 cooldowns are gone), argon is due;
-    // a recent argon failure exists in history.
+    // Account 1: google is in 429 cooldown, argon is due; recent argon failure exists in history.
     const partialCoolingAcc: ManagedAccount = {
       id: 'acc-partial',
       alias: 'Partial',
       dir: '',
       enabled: true,
       createdAt: now - 20 * 86400 * 1000,
-      cooldowns: {},
+      cooldowns: {
+        google: { cooldownUntil: now + 60_000, reason: '429 Rate Limit', consecutiveFailures: 1 },
+      },
       quotas: {
-        google: {
-          remainingFraction: 0,
-          resetTime: new Date(now + 3_600_000).toISOString(),
-          weeklyFraction: 1,
-          weeklyResetTime: dueReset,
-          updatedAt: now,
-        },
+        google: { remainingFraction: 1, weeklyFraction: 1, weeklyResetTime: dueReset, updatedAt: now },
         argon: { weeklyFraction: 1, weeklyResetTime: dueReset, updatedAt: now },
       },
     }

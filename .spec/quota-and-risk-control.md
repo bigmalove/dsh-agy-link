@@ -17,7 +17,7 @@ Google Cloud Code / Antigravity 风控网关会联合校验 TLS 指纹（Go `cry
    - `oauth2.googleapis.com/token` 与 `googleapis.com/oauth2/v1/userinfo` 统一收口于 `src/host/oauth.ts`，携带与 `daily-cloudcode-pa` 完全一致的实时探测版本号 `agyUserAgent(runtimeVersion)`（禁止裸露默认 `undici` 或同 token 混发兜底版本与真实版本），消除重复的 `userinfo` 实现。
    - `agyFetch(url, init, proxyUrl, accountScope)` 按 `accountScope@@effectiveProxy` 隔离 Undici `ProxyAgent` / 连接池（上限 32 LRU，退出时统一关闭），确保共享同一代理出口的不同 Google 账号绝不复用同一条上游 Keep-Alive TCP/TLS 会话。
 4. **启动序列严格串行定锚与按出口错峰**：
-   - 启动时先完成 `agy --version` 版本探测，填充真实版本号并同步给 OAuth 模块后，再允许后续 `QuotaService` 发起请求。
+   - 启动探测在插件加载后异步串行执行以填充真实版本号并同步给 OAuth 模块；`QuotaService` 刷新不等待启动探测（版本未就绪时使用兜底 UA，探测完成后自动切换为真实版本），避免慢启动阻塞配额读取（v0.6.166 `bootProbeEnabled`）。
    - 手动与 CLI 全池配额刷新（`refreshAllQuotas(true)`）同样跳过已停用（`!acc.enabled`）与 `TOS_VIOLATION` 终态封禁账号；按有效出口代理分组（不同代理组间并行）。**同一代理/直连出口内：后台自动轮询强制串行（并发 1），用户手动刷新允许有界并发 2（`QUOTA_FORCE_CONCURRENCY`），且每次账号 START 之间仍插入 `400~850ms` 随机抖动**——「串行到底」曾让 5 号同出口的池子点一次刷新耗掉约 55 秒（2026-11-19 实测），而并发上限 2 + 起点抖动既压掉大部分等待，又不产生同 IP 瞬时多号爆发。调度实现见 `src/features/quota/sweep.ts`（`sweepAccountsByEgress` / `runStaggered`）；Windows 下隔离 REST 账号不再套用全局 `serializeWin32` 锁，同样享受同出口有界并发 2，且 Win32 Credential Manager 读写通过 `stateDir()/bin` 下缓存编译的轻量 `.NET` 辅助程序（`csc.exe` 懒编译，写密钥走 stdin，失败自动回退 `powershell.exe`）完成，避免每次逐号拉起 PowerShell 编译。
    - `AgyAdapter` 请求频率与账号/出口启动间隔采用 **TAT（理论到达时间）** 同步预占算法，防止多并发会话在 `await` 后同时唤醒形成惊群，并在共享出口跨号切换时保持 `350~650ms` 最小安全间隔。
 
@@ -72,6 +72,7 @@ Google Cloud Code / Antigravity 风控网关会联合校验 TLS 指纹（Go `cry
 - **规则**：`ingestModelCatalog` 在「该族没有摘要行」时，若读数按上述判据是周窗口，就只写 `weeklyFraction`/`weeklyResetTime`，5 小时槽位保持「未知」；有真 5 小时读数（<6h）才写 5 小时行。摘要权威时行为不变（按 `sameQuotaWindow` 匹配）。
 - **已落盘的错行必须能自愈**：`undoWeeklyInFiveHourSlot()` 把「5 小时行里装着周窗口、且周行缺失或与该窗口同一时刻」的行搬回周行。否则 `mergeFallbackFamilyQuota` 会用它当「last-known-good」把错误和旧时间戳一起永久冻住（面板上的「数据停留在 …」正是这么来的）。
 - **同一窗口的配额分数只降不升（issue #327）**：`agy /usage` 在后台刷新被 print 模式退出取消时可能返回缓存旧值，解析层却会重新盖上 `updatedAt`。CLI 配额持久化前必须经 `keepDrainedWindows()`：reset 边界不变时保留较低的 5h `remainingFraction` 与周 `weeklyFraction`；新 reset 边界、更低传入值或无旧行正常接受。窗口内真实恢复/升级与既有周窗口规则一样等到下次 reset 才体现。
+- **低额度主动让路可配置**：`cfg.lowQuotaCooldown` 默认为 `true`；关闭时 5h ≤10%、周 ≤5% 及匹配模型的低额度桶不触发预冷却/主动切号，真实族级或模型级 429 冷却仍照常阻止请求。池策略由各自 `AccountPoolManager` 持有，并显式传递给纯选号、倒计时、刷新切号、图片 CLI、预热及 UI 路径；不得通过模块全局状态传递。
 - **套餐徽章必须与卡片一致**：`isStalePlanTier('pro', ev, quotaUnavailable)` —— 账号处于 `no_summary_access` 且**没有任何 5h 证据**时，持久化的 `pro` 与证据矛盾，按 Free 呈现。有 5h 读数的付费账号不受瞬时拒绝影响（`has5h` 仍成立）。
 
 ### 订阅档位判别（Free / Plus / Pro Trial / Pro / Ultra / Enterprise）：权威来源为 `agy acp` `_meta.antigravity.tier`（2026-11-24 / 2026-11-29 / 2026-12-07）
@@ -116,10 +117,11 @@ Google Cloud Code PA 使用 Proto3 JSON 序列化：当配额耗尽（`remaining
 1. **Windows 凭据槽隔离全覆盖（`agy models`、`WarmupService` 与 `agy_ask`）**：
    - Windows 下 `agy.exe` 始终读取全局 `gemini:antigravity` 凭据槽。对隔离辅账号执行 `agy models`、`WarmupService` CLI 探针或 `agy_ask`（`runAgyOnce`）前**必须持有 `acquireCredentialSlot`**；若槽被长任务占用则跳过后台发现，**绝不允许在未切换凭据槽的情况下注入辅账号 `HTTPS_PROXY`**（否则会导致主账号同一 Token 在数秒内横跨多个代理 IP 出口，触发异地重放风控）。
 2. **配额节奏智能调度（Quota Pacing & Surplus Tie-Breaking）**：
-   - 保持 `LOW_QUOTA_5H = 0.10` 与 `LOW_QUOTA_WEEKLY = 0.05` 主动轮换红线不变，Argon 共享池完整继承 `google` 桶的 `nextQuotaResetAt`、`orderByExpiry` 与主动切号判断。
+   - `lowQuotaCooldown`（默认 `true`；环境变量 `DSH_AGY_LOW_QUOTA_COOLDOWN`）决定是否根据 5h ≤10% / 周 ≤5% 的快照执行主动让路。开启时按阈值主动轮换；关闭时不因剩余量预先排除账号，直到上游实际返回 429。族级、模型级真实 429 冷却不受此开关影响。阈值判断、选号、配额刷新时主动切号、重置倒计时及 warmup/UI 展示均使用同一池实例的显式策略，不得使用模块全局可变开关。Argon 共享池完整继承 `google` 桶的 `nextQuotaResetAt`、`orderByExpiry` 与主动切号判断。
    - `orderByExpiry()` 对处于 `QUOTA_WINDOW_MATCH_TOLERANCE_MS`（5 分钟）内的同周期重置时间视为同一批次，在同批次内优先选择**零异常计数（`authStrikes=0` 且无连续失败）且配额时间盈余比（`remainingFraction - timeRemainingFraction`）更高**的账号，避免被秒级重置时间戳抖动误导去消耗濒临见底的账号。
 2. **`TOS_VIOLATION` 终态识别与防级联传染熔断**：
    - 同时在 CLI 输出流（如 `[warning] This service has been disabled in this account for violation of Terms of Service`）与 HTTP 错误体中识别 `TOS_VIOLATION`（提取 `appeal_url`）和 `VALIDATION_REQUIRED`（提取 `validation_url`）。
+   - **判定模式单一来源（`src/common/upstream-refusal.ts`）**：`UPSTREAM_TOS_RE` / `UPSTREAM_VALIDATION_RE` 与 `detectUpstreamRefusal()`（TOS 优先——终态封禁绝不被同一响应里的 "verify your account" 降级为可恢复挑战）是全库唯一允许书写这两种拒答正则的位置。`isTerminalAuthError` / `isValidationRequiredAuthError`（`pool-health.ts`）、`looksLikeTosViolation` / `looksLikeValidationRequired`（`types/diagnostics.ts`）、`isAuthoritativeAuthError`（`types/failures.ts`）、预热探针 `classifyProbe` 与 `describeWarmupError` 全部委托它，验证短语集对所有消费者一致（`VALIDATION_REQUIRED` / `verify your account` / `account verification required`）。`QuotaUnavailableReason` 与 `QuotaSummaryFailure.kind` 直接复用 `UpstreamRefusalKind`，原因 id 与模式不会漂移。**策略差异保留、不合并**：`looksLikeTosViolation` 的账单排除只属于 CLI 文本策略；`describeWarmupError` 仍把 `service has been disabled in this account` 无排除地视为终态——这是已知分歧，由 `test/common/upstream-refusal.test.ts`（脱敏后的真实错误形态 fixtures + 各消费者判定矩阵）钉住，改动必须单独立项并带预热回归测试。任何逃逸到其他文件的新拒答正则由该测试的 single-home 守卫拒绝。
    - 提取与展示契约（`src/common/action-url.ts`）：优先提取 `validation_url` / `appeal_url` 与 `accounts.google.com` / `forms.gle` 链接，不误取 `support.google.com` 帮助链接；`provider/failure.ts` 不因 300 字符摘要截断 `validation_url` / `appeal_url`；每次配额刷新拿到新的挑战链接（`plt`）时同步刷新 `account.authError`（而 `AccountsPanel` 亦优先采用最新 `quotaUnavailable.actionUrl`）；渲染指向 `accounts.google.com` 且存在 `acc.email` 时，自动将空 `authuser` 参数绑定为 `acc.email` 并提供一键复制链接按钮。
    - 一旦某轮请求命中 `TOS_VIOLATION`，立即将该账号标记为终态隔离，且**本轮立即终止自动跨号重放（不消耗 failover 预算去连坐池内其余健康账号）**，向用户明确提示封禁原因与申诉链接。
 3. **同模型族严格单一活跃账号锁死（防同出口多号并发与乒乓切号）**：
@@ -211,7 +213,7 @@ agy 1.5.12 起，普通 `Gemini Models` 组的 description 会**枚举成员**�
 
 ## 额度新鲜度：用完即刷 + 可调全量扫描（2026-11-23）
 
-全量扫描（`refreshAllQuotas`）默认 **60 分钟**一次（`quotaPollIntervalMs`，运行时可用 `/agy config quota-poll <分钟>` 或设置路由 `quotaPollIntervalMs` 调整，下限 60s）。60 分钟意味着"正在烧额度的那个号"最多显示一小时前的数字——这是用户报告"更新不及时"的根因。
+全量扫描（`refreshAllQuotas`）默认 **60 分钟**一次（`quotaPollIntervalMs`，运行时可用 `/agy quota-poll <分钟>` 或设置路由 `quotaPollIntervalMs` 调整，下限 60s）。60 分钟意味着"正在烧额度的那个号"最多显示一小时前的数字——这是用户报告"更新不及时"的根因。
 
 修正：**把刷新花在正在使用的账号上**，而不是提高全池扫描频率（后者是封号风险的主因）。
 

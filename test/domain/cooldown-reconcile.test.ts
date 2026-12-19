@@ -14,7 +14,7 @@ import { WarmupHistoryStore, WarmupService } from '../../src/host/warmup.ts'
 const SHARED_GEMINI_DESC =
   'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash'
 
-test('a residual 429 timer never benches the family and a fresh 100% row keeps the account eligible (screenshot regression)', () => {
+test('updateAccountQuotas clears stale cooldown when fresh 100% quota arrives (screenshot regression)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-cd-reconcile-'))
   try {
     const pool = new AccountPoolManager(dir)
@@ -23,7 +23,7 @@ test('a residual 429 timer never benches the family and a fresh 100% row keeps t
     const reset5h = new Date(now + 4 * 3_600_000 + 16 * 60_000).toISOString()
     const reset7d = new Date(now + 7 * 86_400_000 - 44 * 60_000).toISOString()
 
-    // Simulate a legacy record left behind by an older build (no recordedAt)
+    // Simulate legacy/older cooldown without recordedAt (or older than grace window)
     // alongside an already-100% cached row before the next sync runs.
     pool.updateAccountQuotas(acc.id, {
       google: {
@@ -39,11 +39,9 @@ test('a residual 429 timer never benches the family and a fresh 100% row keeps t
       reason: '429 Rate Limit',
       consecutiveFailures: 2,
     }
-    // 429 cooldowns are disabled: the timer cannot bench the family any more.
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), false)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google', now), null)
+    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), true)
 
-    // Fresh sync reports 100% on both 5h and weekly windows -> residual timer dropped.
+    // Fresh sync reports 100% on both 5h and weekly windows -> cooldown cleared.
     pool.updateAccountQuotas(acc.id, {
       google: {
         remainingFraction: 1,
@@ -63,7 +61,7 @@ test('a residual 429 timer never benches the family and a fresh 100% row keeps t
   }
 })
 
-test('updateAccountQuotas drops a residual 429 timer on window rollover and re-opens the account', () => {
+test('updateAccountQuotas clears cooldown immediately on window rollover even if new quota < 100%', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-cd-rollover-'))
   try {
     const pool = new AccountPoolManager(dir)
@@ -83,16 +81,7 @@ test('updateAccountQuotas drops a residual 429 timer on window rollover and re-o
       },
     })
     pool.recordFailure(acc.id, 'google', '429 Rate Limit')
-    // The 429 itself writes no cooldown: only the drained quota window blocks it.
-    assert.equal(pool.getAccount(acc.id)!.cooldowns.google, undefined)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google'), 'quota')
-    // Legacy build left a timer behind; a rolled-over window must drop it.
-    pool.getAccount(acc.id)!.cooldowns.google = {
-      cooldownUntil: Date.now() + 30 * 60_000,
-      reason: '429 Rate Limit',
-      consecutiveFailures: 1,
-      recordedAt: Date.now() - 5000,
-    }
+    assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google'), 'cooldown')
 
     // Window rolled over to +5h and recovered to 85% within seconds of the 429
     pool.updateAccountQuotas(acc.id, {
@@ -186,7 +175,7 @@ test('reconcileCooldownsFromQuota preserves fresh 429s, partial-weekly-exhausted
   assert.ok(partialAcc.cooldowns.google)
 })
 
-test('shared Argon peer bookkeeping is dropped by both 100% google refresh and clearCooldown("google") while the quota bench stays bidirectional', () => {
+test('shared Argon peer cooldown is cleared by both 100% google quota refresh and clearCooldown("google") even when quotas.argon exists', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-shared-cd-clear-'))
   try {
     const pool = new AccountPoolManager(dir)
@@ -199,58 +188,40 @@ test('shared Argon peer bookkeeping is dropped by both 100% google refresh and c
       google: { remainingFraction: 0.5, resetTime: reset5h, weeklyFraction: 0.5, weeklyResetTime: reset7d, description: SHARED_GEMINI_DESC, updatedAt: now },
       argon: { weeklyFraction: 0.5, weeklyResetTime: reset7d, description: SHARED_GEMINI_DESC, updatedAt: now },
     })
-    // A residual peer bucket from an older build never benches the family...
+    // Even if only argon has a cooldown, clearCooldown(id, 'google', true) must drop both
     pool.getAccount(acc.id)!.cooldowns.argon = { cooldownUntil: now + 600_000, reason: '429', consecutiveFailures: 1 }
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), false)
+    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), true)
 
-    // ...and clearCooldown(id, 'google', true) still drops it.
     pool.clearCooldown(acc.id, 'google', true)
     assert.equal(pool.getAccount(acc.id)!.cooldowns.argon, undefined)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google', now), null)
+    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), false)
 
-    // Fresh 100% google quota drops the shared argon peer bucket as well
+    // And fresh 100% google quota clears shared argon peer cooldown as well
     pool.getAccount(acc.id)!.cooldowns.argon = { cooldownUntil: now + 600_000, reason: '429', consecutiveFailures: 1 }
     pool.updateAccountQuotas(acc.id, {
       google: { remainingFraction: 1, resetTime: reset5h, weeklyFraction: 1, weeklyResetTime: reset7d, description: SHARED_GEMINI_DESC, updatedAt: now + 1000 },
     })
     assert.equal(pool.getAccount(acc.id)!.cooldowns.argon, undefined)
-    assert.equal(pool.explainIneligibility(pool.getAccount(acc.id)!, 'google', now + 1000), null)
-
-    // Shared-group quota bench stays bidirectional: draining google benches the folded argon row too.
-    pool.updateAccountQuotas(acc.id, {
-      google: { remainingFraction: 0.02, resetTime: reset5h, weeklyFraction: 0.5, weeklyResetTime: reset7d, description: SHARED_GEMINI_DESC, updatedAt: now + 2000 },
-    })
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now + 2000), true)
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'argon', now + 2000), true)
-    pool.clearCooldown(acc.id, 'argon', true)
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now + 2000), false)
+    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now + 1000), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('recordModelFailure never locks a model and drops any legacy model bucket', () => {
+test('modelCooldowns are reconciled when fresh model-level quota recovers to 100%', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-model-cd-reconcile-'))
   try {
     const pool = new AccountPoolManager(dir)
     const acc = pool.createAccountSlot('Img')
     const now = Date.now()
     const imgModel = 'gemini-3.1-flash-image'
-    const imgSlug = baseModelSlug(imgModel)
 
     pool.recordModelFailure(acc.id, imgModel, 'capacity exhausted', new Date(now + 4 * 3_600_000).toISOString())
-    assert.equal(pool.getAccount(acc.id)!.modelCooldowns?.[imgSlug], undefined, 'no model cooldown is written')
-    assert.equal(pool.isAccountEligibleForModel(pool.getAccount(acc.id)!, 'google', imgModel), true)
+    assert.equal(pool.isAccountEligibleForModel(pool.getAccount(acc.id)!, 'google', imgModel), false)
 
-    // A bucket persisted by an older build must be discarded, not honored.
-    pool.getAccount(acc.id)!.modelCooldowns = {
-      [imgSlug]: {
-        cooldownUntil: now + 30 * 60_000,
-        reason: '429',
-        consecutiveFailures: 1,
-        recordedAt: now - COOLDOWN_FRESH_GRACE_MS - 1000,
-      },
-    }
+    // Same window after grace period with 100% model quota -> clears model cooldown
+    const imgSlug = baseModelSlug(imgModel)
+    pool.getAccount(acc.id)!.modelCooldowns![imgSlug]!.recordedAt = now - COOLDOWN_FRESH_GRACE_MS - 1000
     pool.updateAccountQuotas(acc.id, {
       google: {
         remainingFraction: 1,
@@ -267,7 +238,7 @@ test('recordModelFailure never locks a model and drops any legacy model bucket',
   }
 })
 
-test('WarmupService probe success clears residual cooldown bookkeeping', async () => {
+test('WarmupService clears family and model cooldown when a probe succeeds', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-warmup-clear-cd-'))
   try {
     const pool = new AccountPoolManager(join(dir, 'pool'))
@@ -283,16 +254,7 @@ test('WarmupService probe success clears residual cooldown bookkeeping', async (
     })
     pool.recordFailure(acc.id, 'google', '429 Rate Limit')
     pool.recordModelFailure(acc.id, 'gemini-4-hydrogen', '429')
-    // A 429 never benches; seed the legacy bucket a previous build would have left.
-    pool.getAccount(acc.id)!.cooldowns.google = {
-      cooldownUntil: now + 30 * 60_000,
-      reason: '429 Rate Limit',
-      consecutiveFailures: 1,
-    }
-    pool.getAccount(acc.id)!.modelCooldowns = {
-      'gemini-4-hydrogen': { cooldownUntil: now + 30 * 60_000, reason: '429', consecutiveFailures: 1 },
-    }
-    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), false)
+    assert.equal(isFamilyCooling(pool.getAccount(acc.id)!, 'google', now), true)
 
     const svc = new WarmupService(
       pool,

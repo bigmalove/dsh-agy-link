@@ -78,7 +78,8 @@
 - 🔄 **三级瀑布流与凭证混排调度 (`google_pool` / `pool_fallback` / `gemini_api_key`)**：支持 `expiry_first`（快过期优先）与 `manual_order`（严格按 `credentialOrder` OAuth + API Key 混排顺次切换）策略；L1 免费配额耗尽后可按 `credits_then_key` / `key_then_credits` 顺序平滑瀑布流降级至 L2 **AI Credits**（`useG1Credits` / `/agy credits`）或 L3 **Gemini API Key 备用池**，配合 **配额重置卡**（`/agy reset-card`）与 `RoutingChangeBus` 实时唤醒，对话不中断。
 - 📊 **CLI 优先多 Bucket 配额监控与自动预热**：默认通过官方 `agy -p /usage` 采集配额（`quotaViaCli: true`），同时展示 **5 小时滚动额度** 与 **7 天周额度** 及消耗节奏指示；支持单账号/一键预热及宿主驱动的持久化预热进度条，可按需开启到达重置窗口自动预热（`autoWarmup`）。
 - 🧠 **抖动安全鉴权与风控熔断**：基于 agy 运行日志的 `keyringAuth` 传输证据精准区分代理抖动（自动按 `NETWORK` 重试）与真实登出（粘性 `authRequired` 需二次确认），绝不误伤健康账号；遇 `TOS_VIOLATION` 立即隔离该账号并停止自动故障转移，防止连坐封号。
-- 🔑 **浏览器免粘贴 OAuth、Token 与 API Key 导入**：控制台统一三标签添加弹窗，支持一键唤起系统浏览器 PKCE 回环捕获凭证（含手动回调粘贴兜底）、`refresh_token` / Token JSON 直接导入以及多 Gemini API Key 管理。
+- 🔑 **统一四标签凭据入口（OAuth / Token / API Key / Gemini App）**：控制台「➕ 添加账号」弹窗统一收纳浏览器免粘贴 PKCE 回环登录（含手动回调粘贴兜底）、`refresh_token` / Token JSON 导入、多 Gemini API Key 管理，以及可选的 **Gemini App (Task Mode)** 桌面端对等通道（按宿主操作系统自动适配）；具备抖动安全 `NETWORK`/`AUTH` 区分与 `TOS_VIOLATION` 熔断。
+- 🖥️ **可选对等通道：Gemini App (Task Mode)**（默认关闭，零开销 opt-in）：与主 `agy` CLI 完全解耦；启用后注册 `gemini-app` Provider，通过 macOS 原生 `osascript` 辅助功能（无需任何第三方二进制）或 Windows UI Automation + 文件交接（`.gemini-handoff/`，自动写入 `.git/info/exclude`）调用本地 macOS/Windows Gemini 桌面端或远端 Worker，支持双层身份引用计数槽、免重启 HTTP/SOCKS5 动态代理网关与被动限流切换。详见 [docs/GEMINI-APP-ARCHITECTURE.md](./docs/GEMINI-APP-ARCHITECTURE.md)。
 - 🌐 **独立账号代理**：每个 OAuth 账号与 API Key 均可单独配置 HTTP(S) / SOCKS 代理，未配置时回退全局代理或自动探测系统代理。
 
 ---
@@ -89,7 +90,7 @@
 | --- | --- |
 | 🎨 **官方专属品牌与 4 标签控制台** | `assets/icon.svg` 矢量微标自适应深浅主题；顶部 `AGY · 别名` 徽标弹窗与「设置 → 插件 → Antigravity」共用 **账号与配额 / 模型与编排 / 功能与界面 / 运行与生态** 4 标签控制台，窄屏自动切换全屏抽屉并支持触控重排 |
 | 📋 **按账号真实模型目录与编排器配置** | 同步 `agy 1.5.25`（含 `Gemini 4 Neon / Carbon / Hydrogen`、`Orchestrator` 与 `Claude Opus/Sonnet 5.5`）模型目录，提供允许清单勾选（`selectedModels`）、`poolWideCatalog` 并集路由、动态思考档自愈，以及 Orchestrator 上级 Planner / 下级 Executor 独立模型配置 |
-| 🛡️ **4 档权限、OS 沙箱、反向 MCP 桥与提问直连** | 支持 `skip`、`auto`、`accept-edits`、`plan`（`/aplan` 单次只读守卫）与 `--sandbox`；`mcpBridge` 支持 `global/workspace/both/acp`（ACP 会话级直传）、DSH 0.2.3+ 持久化 PTC `run_code` 桥接、超长工具名自动压缩与独立 `mcpSchemaDoctor`；`askQuestionBridge` 将 CLI `ask_question` 与 MCP `ask_user_question` 直接桥接至 DSH 原生交互提问卡片。详见[桥接配置](docs/CONFIGURATION.md) |
+| 🛡️ **4 档权限、OS 沙箱、反向 MCP 桥与提问直连** | 支持 `skip`、`auto`、`accept-edits`、`plan`（`/aplan` 单次只读守卫）与 `--sandbox`；`mcpBridge` 支持 `global/workspace/both/acp`（ACP 会话级直传）、标准 MCP 工具桥接（DSH PTC 模式下隐藏并拒绝原始 `run_code` 程序）、超长工具名自动压缩与独立 `mcpSchemaDoctor`；`askQuestionBridge` 将 CLI `ask_question` 与 MCP `ask_user_question` 直接桥接至 DSH 原生交互提问卡片。详见[桥接配置](docs/CONFIGURATION.md) |
 | ⚡ **默认持久化 `agy acp` / CLI (`-p`) 双传输** | 默认开启持久化 `agy acp` stdio JSON-RPC 会话池（主回合与 `isAux` 辅助请求均复用，支持在途非守护后台任务/子代理/Swarm 自动异步保活并在人工 steer 时立即让行，流前异常无缝回退 `cli`）；后台 `/usage` 配额刷新自动避让活跃对话回合 |
 | 🃏 **全链路工具卡片与 Generative UI** | 镜像 Terminal / Diff / Read / Search / MCP（含 `alwaysLoad` 阈值调控与直调拆解）卡片，并为 `swarm`、`run_workflow`、`schedule`、`manage_task`、子代理与 `image-generator` 提供专属卡片；工具结果会剥离 agy 状态信封、解出 MCP `CallToolResult` 载荷（含内联图片）；支持 `<agent-embed>` 严格 CSP 沙箱微件 |
 | 🧭 **Orchestrator 编排页（右栏）** | 新增「编排」页与头部入口：两个席位卡（planner / executor 及其模型、调用次数、最近上下文）、planner 的计划（Markdown 渲染）、`update_steps` 待办、子代理与后台任务、按席位着色的工具步骤流，以及本轮 token 与真实上下文窗口；支持 `showOrchestration` / `nativeSubagents` 一键显隐与禁用 |
@@ -112,7 +113,9 @@
 | **3. Node.js ≥ 24** | DSH 运行环境；`node --version` 验证 |
 | **4. Google Antigravity `agy` CLI (≥ 1.5)** | 按 [Google 官方安装文档](https://antigravity.google/docs/cli/install) 安装；`agy --version` 验证 |
 
-> 💡 即使 `agy` 尚未登录，也可以直接安装插件；随后点击顶部 `AGY` 徽标或进入「设置 → 插件 → Antigravity」，点击「➕ 添加 Google 账号」即可直接在浏览器中完成登录。
+> 💡 即使 `agy` 尚未登录，也可以直接安装插件；随后点击顶部 `AGY` 徽标或进入「设置 → 插件 → Antigravity」，点击「➕ 添加账号」即可直接在浏览器中完成登录。
+>
+> 💡 **与「Gemini App」通道的区别**：**主通道、`agy` 对话、配额监控及「一键预热 / 自动预热」均仅依赖官方 `agy` CLI，不需要安装 Gemini 桌面端。** 仅当你主动启用可选的 `Gemini App (Task Mode)` 对等通道时，才需要对应条件（控制台自动按宿主平台适配）：macOS 需安装 `/Applications/Gemini.app` 并在系统设置中授予辅助功能权限（驱动使用系统自带 `osascript`，无需 `cua-driver`）；Windows 需安装 `Gemini.exe`；Linux / 无头环境通过填写远端 macOS/Windows Worker 地址接入。
 
 ---
 
@@ -132,7 +135,7 @@ dsh plugin --profile web add dsh-agy-link
 #   /agy status
 
 # 3. 登录与添加账号：
-#   方式 A：点击顶部导航栏的 "AGY (n)" 徽标 → "➕ 添加账号 / 密钥"，支持浏览器一键登录、导入 Token 或添加 Gemini API Key；
+#   方式 A：点击顶部导航栏的 "AGY (n)" 徽标 → "➕ 添加账号"，支持浏览器一键登录、导入 Token、Gemini API Key 或可选 Gemini App；
 #   方式 B：执行 /agy auth 为主账号发起登录，/agy pool 查看账号 ID，
 #           再用 /agy auth <账号 ID|别名|邮箱> 重新登录备用账号，/agy auth-status 查询结果。
 
@@ -266,6 +269,9 @@ Windows 上所有 `agy.exe` 共用同一个凭据管理器条目 `gemini:antigra
 ### `agy` 自己的自动更新子进程也会闪窗？
 `agy >= 1.4.2` 会在距上次更新检查满 15 分钟后派生可见控制台检查链。插件默认在 Windows 上启用 `suppressAgyAutoUpdate`（环境变量 `DSH_AGY_SUPPRESS_AUTOUPDATE`），每次 spawn 前刷新对应 `agy home` 的 `last_check.timestamp`，避免派生可见窗口链；手动运行 `agy update` 完全不受影响。
 
+### Windows 下 `agy` 自更新到一半后所有对话都报 `AGY_NOT_INSTALLED`（`agy binary not found`）？
+这是 `agy` 自身更新器的换名流程：它先把运行中的 `agy.exe` 改名为 `agy.exe.<时间戳>.old`，写出 `.new` 后再换回。2026-12-17 实机遇到过换回没完成、且留下的 `.new` 自己都起不来（Go runtime 直接 panic）——常驻的 `agy acp` 仍靠内存里的旧进程继续服务，直到切模型或重启要拉起新进程时才集体失败。`>= 0.6.178` 起，插件正常探测不到 `agy` 时会自动从安装目录的 `agy.exe.<数字>.old` 备份里按新→旧挑一个，用真正的 `--version` 证明能跑后再恢复为 `agy.exe`，并把已过期的 `.new` 改名为 `.new.corrupt-*` 隔离（新鲜 `.new` 视为仍在下载，不碰）；宿主日志会打印 `[agy-bin] restored agy ...`，回来后直接重发消息即可，无需重启 DSH。没有任何备份通过校验时仍按原样报 `AGY_NOT_INSTALLED`，也可手动把任一 `agy.exe.*.old` 复制回 `agy.exe` 或重装 agy。
+
 ### 某个模型选定思考强度后提示 `--effort is not supported`？
 插件内置思考强度自适应学习：遇到模型拒绝 `--effort` 时自动无参数原样重放确保本轮完成，并将该模型记入 `~/.dsh/agy-link/effort-unsupported.json`，后续自动隐藏该模型的档位选择。
 
@@ -278,6 +284,10 @@ DSH 切换模型前会先用当前会话原本的模型执行上下文压缩；�
 ### 超长消息尾部内容被模型忽略或截断（#223）？
 `agy` 单条提示词物理上限约 `192 KB`（其自身系统提示、工具声明与 Skill 也会计入该预算）。插件默认 `promptMaxBytes` 为 `150000` 字节；若仍被截断，可继续调低该配置（最小 `16000`）。
 
+### 为什么反向 MCP 桥在 DSH 0.3 的 PTC 模式下没有列出工具？
+
+DSH 0.3 的 PTC 只公开程序入口 `run_code`。从 DSH 0.2.3 开始，使用 `toolStep` 的宿主自行决定程序内部的可用工具，反向桥无法保证屏蔽 `agy_ask`、`agy_tool`、`agy_image` 等递归调用。因此桥接端始终隐藏并拒绝外部提交的原始程序，即使开放所有工具也一样。要让 AGY 单独发现和调用 DSH 工具，请使用标准模式。DSH 0.2.2 继续通过过滤后的 `toolSet` 限制程序内调用。
+
 ### 外置第三方 MCP 报错 `missing field: items`？
 插件会自动包装 `~/.gemini/config/mcp_config.json` 中的第三方 `stdio` 服务并修补缺少 `items` 的数组声明；但 `url` 形式（HTTP / SSE）的服务无法包装，建议移除 `agy` 侧重复外置配置并统一经由 DSH MCP 桥暴露。
 
@@ -287,6 +297,7 @@ DSH 切换模型前会先用当前会话原本的模型执行上下文压缩；�
 
 - [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — 全量配置键、环境变量、默认值与无头最小权限参考（唯一真相源）
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 分层架构、Provider 流水线、HTTP 路由与开发门禁
+- [docs/GEMINI-APP-ARCHITECTURE.md](./docs/GEMINI-APP-ARCHITECTURE.md) — Gemini App (Task Mode) 跨平台对等通道架构与代理/交接设计
 - [docs/SECURITY-NOTES.md](./docs/SECURITY-NOTES.md) — 认证与凭据隔离、威胁模型、路由限域、`/embed` CSP 与 MCP 桥接边界
 - [docs/README.en.md](./docs/README.en.md) — English documentation
 

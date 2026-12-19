@@ -98,11 +98,12 @@ test('resolveConsoleHealth keeps pool and gemini_api_key health states consisten
       primaryAccountId: 'a1',
       accounts: [sampleAccount({
         id: 'a1',
-        quotas: {
-          google: { remainingFraction: 0, resetTime: new Date(future).toISOString(), updatedAt: Date.now() },
-          argon: { remainingFraction: 0, resetTime: new Date(future).toISOString(), updatedAt: Date.now() },
-          anthropic: { remainingFraction: 0, resetTime: new Date(future).toISOString(), updatedAt: Date.now() },
-          openai: { remainingFraction: 0, resetTime: new Date(future).toISOString(), updatedAt: Date.now() },
+        quotas: { google: {}, argon: {}, anthropic: {}, openai: {} },
+        cooldowns: {
+          google: { cooldownUntil: future, reason: 'rate_limit', consecutiveFailures: 1 },
+          argon: { cooldownUntil: future, reason: 'rate_limit', consecutiveFailures: 1 },
+          anthropic: { cooldownUntil: future, reason: 'rate_limit', consecutiveFailures: 1 },
+          openai: { cooldownUntil: future, reason: 'rate_limit', consecutiveFailures: 1 },
         },
       })],
     },
@@ -293,16 +294,16 @@ test('resolveConsoleHealth, GeminiKeyCard, AddGeminiKeyForm, and AccountsPanel p
   const now = Date.now()
   const future = now + 60_000
   const basePool = defaultPoolData()
-  const resetIso = new Date(future).toISOString()
-  // 429 cooldowns are gone: an unavailable L1 slot is expressed as a proactive
-  // quota bench (remainingFraction 0 with a future reset).
-  const benchedQuotas = {
-    google: { remainingFraction: 0, resetTime: resetIso, updatedAt: now },
-    argon: { remainingFraction: 0, resetTime: resetIso, updatedAt: now },
-    anthropic: { remainingFraction: 0, resetTime: resetIso, updatedAt: now },
-    openai: { remainingFraction: 0, resetTime: resetIso, updatedAt: now },
-  }
-  const cooledAccount = sampleAccount({ id: 'a1', quotas: benchedQuotas })
+  const cooledAccount = sampleAccount({
+    id: 'a1',
+    quotas: { google: {}, argon: {}, anthropic: {}, openai: {} },
+    cooldowns: {
+      google: { cooldownUntil: future, reason: 'quota', consecutiveFailures: 1 },
+      argon: { cooldownUntil: future, reason: 'quota', consecutiveFailures: 1 },
+      anthropic: { cooldownUntil: future, reason: 'quota', consecutiveFailures: 1 },
+      openai: { cooldownUntil: future, reason: 'quota', consecutiveFailures: 1 },
+    },
+  })
 
   // L1 cooling + L2 credits available -> ready
   assert.equal(resolveConsoleHealth({
@@ -321,28 +322,28 @@ test('resolveConsoleHealth, GeminiKeyCard, AddGeminiKeyForm, and AccountsPanel p
       resolvedActiveKeyId: 'k1',
       keys: [
         { id: 'k1', alias: 'Alpha Key', masked: 'AIza...1111', baseUrl: '', enabled: true, createdAt: 1 },
-        { id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: 'https://relay.example.com', enabled: false, createdAt: 2 },
+        { id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: 'https://relay.example.com', enabled: true, createdAt: 2, cooldownUntil: future },
       ],
     },
   }
   assert.equal(resolveConsoleHealth(statusWithKeys, now).state, 'ready')
 
-  // L1 benched + every fallback tier unusable (disabled key) -> warn
+  // L1 cooling + all fallback tiers cooling -> warn
   assert.equal(resolveConsoleHealth({
     ...statusWithKeys,
     geminiKeyPool: {
       activeKeyId: 'k2',
-      keys: [{ id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: '', enabled: false, createdAt: 2 }],
+      keys: [{ id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: '', enabled: true, createdAt: 2, cooldownUntil: future }],
     },
   }, now).state, 'warn')
 
-  // pool_fallback with 0 OAuth accounts: unusable keys -> warn, all enabled keys authInvalid -> error (never needsAuth)
+  // pool_fallback with 0 OAuth accounts: cooling keys -> warn, all enabled keys authInvalid -> error (never needsAuth)
   assert.equal(resolveConsoleHealth({
     authMode: 'pool_fallback',
     pool: { ...basePool, accounts: [] },
     geminiKeyPool: {
       activeKeyId: 'k2',
-      keys: [{ id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: '', enabled: false, createdAt: 2 }],
+      keys: [{ id: 'k2', alias: 'Beta Key', masked: 'AIza...2222', baseUrl: '', enabled: true, createdAt: 2, cooldownUntil: future }],
     },
   } as StatusPayload, now).state, 'warn')
   assert.equal(resolveConsoleHealth({

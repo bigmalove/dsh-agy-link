@@ -164,12 +164,13 @@ test('agyOverflowContextMode=archive spills full >40KB backstory to a .txt file 
     assert.match(plan.prompt, /SYSTEM-POLICY-MARKER/, 'system policy stays inline')
     assert.match(plan.prompt, /TURN84-CH2-TAIL/, 'newest turn stays inline')
 
-    const transferDir = join(home, 'agy-link', 'context-transfer')
-    const txtFiles = readdirSync(transferDir).filter((f) => f.endsWith('.txt'))
-    assert.equal(txtFiles.length, 1, 'should write exactly one .txt archive file')
-    assert.ok(plan.addDirs.includes(transferDir), 'archive directory must be mounted via --add-dir')
+    const transferRoot = join(home, 'agy-link', 'context-transfer')
+    const sessionDirs = readdirSync(transferRoot).map((d) => join(transferRoot, d))
+    const txtPaths = sessionDirs.flatMap((dir) => readdirSync(dir).filter((f) => f.endsWith('.txt')).map((f) => join(dir, f)))
+    assert.equal(txtPaths.length, 1, 'should write exactly one .txt archive file')
+    assert.ok(sessionDirs.some((dir) => plan.addDirs.includes(dir)), 'session archive directory must be mounted via --add-dir')
 
-    const archived = readFileSync(join(transferDir, txtFiles[0]!), 'utf8')
+    const archived = readFileSync(txtPaths[0]!, 'utf8')
     assert.match(archived, /BACKSTORY-START-MARKER/)
     assert.match(archived, /BACKSTORY-MID-MARKER/)
     assert.match(archived, /BACKSTORY-END-MARKER/, 'archive mode must not clip single turns at 40 KB')

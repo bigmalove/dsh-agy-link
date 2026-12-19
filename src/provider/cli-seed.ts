@@ -7,13 +7,22 @@ import { isGeminiKeyAccountId } from '../common/pool-types.ts'
 import { Err, extractAgyQuotaBanner, looksLikeRateLimit } from '../common/types.ts'
 import { readAccountCredential } from '../domain/credentials/backup.ts'
 import { accountTokenFilePath } from '../domain/credentials/docs.ts'
-import { conversationsDirFor, diffConversations, snapshotConversations } from '../host/discovery.ts'
-import { resolveModelSlug } from '../host/models.ts'
-import { StreamJsonParser } from '../host/parser.ts'
-import { buildStreamInputLine, ensureIsolatedKeychain, startAgyProcess, stripNulBytes } from '../host/runner.ts'
+import { resolveModelSlug } from '../domain/models/parse.ts'
+import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
+import { buildStreamInputLine, startAgyProcess, stripNulBytes } from '../runtime/agy/process.ts'
 import { buildAgyEnv } from '../runtime/net/account-env.ts'
 import { markRequestDone } from '../runtime/agy/reaper.ts'
-import { buildAgyArgs, brief, resolveEffectiveAgySettings, type AttemptDeps, type AttemptInput } from './attempt.ts'
+import {
+  buildAgyArgs,
+  brief,
+  conversationsDirFor,
+  diffConversations,
+  resolveEffectiveAgySettings,
+  snapshotConversations,
+  StreamJsonParser,
+  type AttemptDeps,
+  type AttemptInput,
+} from './attempt.ts'
 
 const SEED_CHUNK_TIMEOUT_MS = 120_000
 
@@ -168,4 +177,20 @@ export async function seedCliConversationChunks(
     conversationId = await runOneCliSeedChunk(ctx, chunks[i]!, conversationId, i, chunks.length)
   }
   return conversationId
+}
+
+export async function maybeSeedCliChunks(
+  deps: AttemptDeps,
+  attemptInput: AttemptInput,
+  slot: { releaseOnce(): void },
+): Promise<void> {
+  if (!attemptInput.seedPrompts?.length) return
+  try {
+    const seededCid = await seedCliConversationChunks(deps, attemptInput)
+    attemptInput.binding = { ...(attemptInput.binding ?? { lastMessageCount: 0, updatedAt: Date.now(), model: attemptInput.activeModel }), conversationId: seededCid }
+  } catch (err) {
+    slot.releaseOnce()
+    deps.clearInFlightPrompt(attemptInput.sessionKey, attemptInput.prompt)
+    throw err
+  }
 }

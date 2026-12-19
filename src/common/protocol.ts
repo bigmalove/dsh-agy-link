@@ -32,6 +32,9 @@ export interface AgyAccountInfo {
 }
 
 export interface BridgeLease {
+  /** Opaque host-only receipt, never part of the MCP wire format. */
+  sealTurn?(): object
+  bridgeTools?: GenerateOptions['tools']
   serverName: string
   bind(owner: string): string
   resume(): void

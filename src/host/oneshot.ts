@@ -20,6 +20,7 @@ import type { AccountPoolManager } from './pool.ts'
 import type { GeminiKeyPoolManager } from './gemini-key-pool.ts'
 import {
   AbortedWaitError,
+  PrimaryIdentityTransientError,
   SlotUnavailableError,
   WaitTimeoutError,
   acquireCredentialSlot,
@@ -44,9 +45,9 @@ import {
 } from './run-settlement.ts'
 import { resolveEffectiveAgySettings } from '../provider/attempt-settings.ts'
 import { parsePrintTimeoutMinutes } from '../common/config.ts'
-import { inlineFiles, schemaArgs } from './oneshot-files.ts'
+import { prepareOneShotCwdAndPrompt, schemaArgs } from './oneshot-files.ts'
 
-export { inlineFiles, schemaArgs } from './oneshot-files.ts'
+export { inlineFiles, resolveDirectoryChain, resolveSpawnCwd, schemaArgs } from './oneshot-files.ts'
 export type { OneShotResult } from './run-settlement.ts'
 
 /**
@@ -170,6 +171,7 @@ async function runSingleOneShotAttempt(opts: {
       if (e instanceof WaitTimeoutError) {
         return { kind: 'done', result: { ok: false, text: '', conversationId: null, ...accountTag, error: 'timed out waiting for agy credential slot', durationMs: 0 } }
       }
+      if (e instanceof PrimaryIdentityTransientError && canRetry) return { kind: 'retry', error: e.message, durationMs: 0 }
       if (e instanceof SlotUnavailableError) {
         if (pool && account) {
           if (routeTier === 'pool_free') settleSlotUnavailable(pool, account, family, model, e)
@@ -180,8 +182,7 @@ async function runSingleOneShotAttempt(opts: {
         }
         return { kind: 'done', result: { ok: false, text: '', conversationId: null, ...accountTag, error: e.message, durationMs: 0 } }
       }
-      const msg = e instanceof Error ? e.message : String(e)
-      return { kind: 'done', result: { ok: false, text: '', conversationId: null, ...accountTag, error: msg, durationMs: 0 } }
+      return { kind: 'done', result: { ok: false, text: '', conversationId: null, ...accountTag, error: e instanceof Error ? e.message : String(e), durationMs: 0 } }
     }
 
     if (account && account.dir && !isGeminiKeyAccountId(account.id)) ensureIsolatedKeychain(account.dir)
@@ -228,12 +229,11 @@ async function runSingleOneShotAttempt(opts: {
         }
       }
     }
-    const effectiveCwd = cwd && cwd.trim() !== '' ? cwd.trim() : (cfg.workspaceRoot !== '' ? cfg.workspaceRoot : undefined)
     onAttemptStart?.()
     const proc = startAgyProcess({
       bin,
       args,
-      cwd: effectiveCwd,
+      cwd,
       timeoutMs,
       signal,
       env: oneshotEnv(cfg, account),
@@ -367,12 +367,10 @@ export async function runAgyOnce(
     if (learned.some((m) => m !== '' && sameModelId(m, effectiveModel))) activeEffort = ''
   }
 
-  let prompt = req.prompt
-  if (req.readPaths && req.readPaths.length > 0) {
-    const workDir = req.cwd && req.cwd.trim() !== '' ? req.cwd.trim() : (cfg.workspaceRoot !== '' ? cfg.workspaceRoot : process.cwd())
-    prompt = await inlineFiles(prompt, req.readPaths, workDir)
-  }
-  prompt = stripNulBytes(prompt)
+  const prepared = await prepareOneShotCwdAndPrompt(req.prompt, req.cwd, cfg.workspaceRoot, req.readPaths)
+  if (!prepared.ok) return { ok: false, text: '', conversationId: null, error: prepared.error, durationMs: 0 }
+  const effectiveCwd = prepared.cwd
+  const prompt = stripNulBytes(prepared.prompt)
 
   if (cfg.authMode === 'gemini_api_key' && !isGeminiApiKeyCompatibleModel(effectiveModel)) {
     return {
@@ -495,7 +493,7 @@ export async function runAgyOnce(
         baseArgs: attemptArgs,
         prompt,
         ...(attempt === 0 && req.conversationId !== undefined ? { conversationId: req.conversationId } : {}),
-        ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
+        ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
         hasSchema,
         ...(activeEffort !== '' ? { effort: activeEffort } : {}),
         timeoutMs,

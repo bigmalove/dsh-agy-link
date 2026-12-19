@@ -48,6 +48,15 @@ export function handleRoutingConfigChange(services: HostServices, key: string, v
     services.routingBus?.notify()
     return
   }
+  if (key === 'mcpEagerTools') {
+    services.bridgeState?.bridge?.noteToolsChanged()
+    return
+  }
+  if (key === 'lowQuotaCooldown') {
+    services.notifyPicker()
+    services.routingBus?.notify()
+    return
+  }
   if (
     key === 'poolFallbackOrder' ||
     key === 'useG1Credits' ||

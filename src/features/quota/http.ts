@@ -3,6 +3,7 @@
 // 401/403/network fallbacks match the previous QuotaService bodies.
 import { randomUUID } from 'node:crypto'
 import { extractHttpsActionUrlFromText } from '../../common/action-url.ts'
+import type { UpstreamRefusalKind } from '../../common/upstream-refusal.ts'
 import { looksLikeTosViolation, looksLikeValidationRequired } from '../../common/types.ts'
 import { agyUserAgent } from '../../domain/quota/identity.ts'
 import type {
@@ -10,8 +11,9 @@ import type {
   QuotaSummaryResponse,
   UserQuotaResponse,
 } from '../../domain/quota/parse.ts'
+import { AGY_ENDPOINTS, OAUTH_USERINFO_URL } from '../../common/oauth-constants.ts'
 import { agyFetch } from '../../host/net.ts'
-import { AGY_ENDPOINTS, fetchUserInfo as fetchOAuthUserInfo, OAUTH_USERINFO_URL } from '../../host/oauth.ts'
+import { fetchUserInfo as fetchOAuthUserInfo } from '../../host/oauth.ts'
 import {
   endpointHealthKey,
   orderEndpointsByHealth,
@@ -32,11 +34,11 @@ export interface QuotaSummaryFailure {
    * `no_summary_access` — the backend refuses the SUMMARY endpoint for this
    * account (free tier: `403 PERMISSION_DENIED`). Terminal for the summary call
    * only; the account can still serve models, so it keeps polling (#137).
-   * `validation_required` / `tos_violation` — Google `403 PERMISSION_DENIED`
-   * carrying `VALIDATION_REQUIRED` or `TOS_VIOLATION`; must never be mislabeled
-   * as a free-tier account.
+   * `UpstreamRefusalKind` (`validation_required` / `tos_violation`) — Google
+   * `403 PERMISSION_DENIED` carrying `VALIDATION_REQUIRED` or `TOS_VIOLATION`;
+   * must never be mislabeled as a free-tier account.
    */
-  kind: 'no_license' | 'no_summary_access' | 'validation_required' | 'tos_violation' | 'auth' | 'http' | 'network'
+  kind: 'no_license' | 'no_summary_access' | UpstreamRefusalKind | 'auth' | 'http' | 'network'
   status?: number
   detail?: string
   /** Optional HTTPS verification/appeal URL extracted from structured 403 details. */

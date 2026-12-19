@@ -259,18 +259,18 @@ export class EventMapper {
     }
   }
 
+  private *emitHostHandoff(ev: Extract<AgyEvent, { kind: 'host-handoff' }>): Generator<StreamChunk> {
+    yield* this.flushPendingEmbed()
+    const close = this.closeOpen(); if (close) yield close
+    const out = buildHostHandoffChunks({ callId: ev.callId, toolName: ev.toolName, argumentsJson: ev.arguments, ...(ev.conversationId !== undefined ? { conversationId: ev.conversationId } : {}), blockIdx: this.blockIdx, toolCallStates: this.toolCallStates, finalUsage: () => (this.opts.usage?.consumeSpanUsage ? this.opts.usage.consumeSpanUsage() : this.opts.usage?.finalUsage({})) })
+    yield* out.chunks; this.blockIdx = out.nextBlockIdx; this.finished = true
+  }
+
   *map(ev: AgyEvent, absIndex: number): Generator<StreamChunk> {
-    if (this.finished) return
-    if (ev.kind === 'init') return
-    if (ev.kind === 'garbage') return
+    if (this.finished || ev.kind === 'init' || ev.kind === 'garbage') return
     yield* this.emitCompactionNoticeIfPending()
     yield* this.flushBannerOnlyThoughts()
-    if (ev.kind === 'host-handoff') {
-      yield* this.flushPendingEmbed()
-      const close = this.closeOpen(); if (close) yield close
-      const out = buildHostHandoffChunks({ callId: ev.callId, toolName: ev.toolName, argumentsJson: ev.arguments, ...(ev.conversationId !== undefined ? { conversationId: ev.conversationId } : {}), blockIdx: this.blockIdx, toolCallStates: this.toolCallStates, finalUsage: () => (this.opts.usage?.consumeSpanUsage ? this.opts.usage.consumeSpanUsage() : this.opts.usage?.finalUsage({})) })
-      yield* out.chunks; this.blockIdx = out.nextBlockIdx; this.finished = true; return
-    }
+    if (ev.kind === 'host-handoff') { yield* this.emitHostHandoff(ev); return }
     if (ev.kind === 'step') {
       if (ev.usage) this.opts.usage?.noteStepUsage(ev.usage, ev.stepKey)
       if (ev.stepKind === 'text') {

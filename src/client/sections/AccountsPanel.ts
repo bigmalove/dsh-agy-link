@@ -28,6 +28,7 @@ import { h } from '../react.ts';
 import { S } from '../styles.ts';
 import { uiIcon } from '../icons.ts';
 import { Button } from '../ui/Button.ts';
+import type { ToastType } from '../ui/Toast.ts';
 import type { Translator } from '../hooks/useTranslation.ts';
 import { renderFamilyQuotaBar, renderQuotaUnavailableNote } from './QuotaPanel.ts';
 import {
@@ -41,6 +42,7 @@ import {
 	type AccountsPanelHandlers,
 } from './AccountCardParts.ts';
 import { GeminiKeyCard } from './GeminiKeyCard.ts';
+import { renderGeminiAppGridCards, type GeminiAppPoolController } from './GeminiAppPanel.ts';
 
 export type { AccountsPanelHandlers };
 
@@ -54,6 +56,7 @@ export interface AccountsPanelProps {
 	quotaRefreshing?: readonly string[];
 	/** Live + last-run warmup status from the host. */
 	warmupState?: WarmupStatusSnapshot | null;
+	lowQuotaCooldown?: boolean;
 	proxyInputs: Record<string, string>;
 	setProxyInputs: (next: Record<string, string>) => void;
 	editingProxyId: string | null;
@@ -73,6 +76,8 @@ export interface AccountsPanelProps {
 	poolSelectionPolicy?: PoolSelectionPolicy;
 	credentialOrder?: readonly string[];
 	authMode?: AuthMode;
+	geminiApp?: GeminiAppPoolController;
+	onShowToast?: (text: string, type?: ToastType) => void;
 	handlers: AccountsPanelHandlers;
 }
 
@@ -112,9 +117,10 @@ function renderFamilyBar(params: {
 	loadingAction: string | null
 	unactivated: { has: (key: string) => boolean }
 	handlers: AccountsPanelHandlers
+	lowQuotaCooldown?: boolean
 }): unknown {
-	const { t, label, familyKey, acc, isSyncing, now, authRequired, activeIds, pinnedIds, loadingAction, unactivated, handlers } = params
-	const cooling = isFamilyCooling(acc, familyKey, now)
+	const { t, label, familyKey, acc, isSyncing, now, authRequired, activeIds, pinnedIds, loadingAction, unactivated, handlers, lowQuotaCooldown = true } = params
+	const cooling = isFamilyCooling(acc, familyKey, now, lowQuotaCooldown)
 	const isFamActive = Boolean(acc.enabled && !authRequired && !cooling && activeIds[familyKey] === acc.id)
 	const isFamPinned = Boolean(isFamActive && pinnedIds[familyKey] === acc.id)
 	// A prediction must be pinnable, otherwise the account serves a family
@@ -129,6 +135,7 @@ function renderFamilyBar(params: {
 		unactivatedWeekly: unactivated.has(`${familyKey}:weekly`),
 		onSetActive: () => void handlers.setActiveAccount(acc.id, familyKey),
 		onClearCooldown: () => void handlers.clearCooldown(acc.id, familyKey),
+		lowQuotaCooldown,
 	})
 }
 
@@ -145,7 +152,7 @@ function renderOAuthAccountCard(params: {
 }): unknown {
 	const { props, acc, accIndex, unifiedIndex, unifiedTotal, inactiveInStrategy, activeIds, pinnedIds, now } = params;
 	const {
-		t, pool, accounts, accountModels, loadingAction, quotaRefreshing = [], warmupState,
+		t, pool, accounts, accountModels, loadingAction, quotaRefreshing = [], warmupState, lowQuotaCooldown = props.lowQuotaCooldown !== false,
 		proxyInputs, setProxyInputs, editingProxyId, setEditingProxyId, aliasInputs, setAliasInputs,
 		editingAliasId, setEditingAliasId, expandedModels, toggleExpand, handlers,
 	} = props;
@@ -153,17 +160,17 @@ function renderOAuthAccountCard(params: {
 	const isPrimary = acc.id === pool?.primaryAccountId;
 	const authState = accountAuthState(acc);
 	const isAuthRequired = authState !== 'healthy';
-	const isFullyCooling = isAccountFullyCooling(acc, now);
+	const isFullyCooling = isAccountFullyCooling(acc, now, lowQuotaCooldown);
 	const isSyncing = loadingAction === `refresh:${acc.id}` || (loadingAction === 'refresh:all' && acc.enabled) || quotaRefreshing.includes(acc.id);
 	const { isWarming, isWarmupQueued, accWarmup, unactivated } = resolveCardWarmupState(warmupState, loadingAction, acc.id);
 	const hasClaude = accountHasFamilyAccess(acc, 'anthropic', accountModels?.[acc.id], now);
 	const hasOpenAi = accountHasFamilyAccess(acc, 'openai', accountModels?.[acc.id], now);
 	const hasArgon = accountHasArgon(acc, undefined, accountModels?.[acc.id] !== undefined ? { source: 'discovered', models: accountModels[acc.id] } : undefined);
 	const frameFamilies = QUOTA_FAMILIES.filter((fam) =>
-		(fam !== 'argon' || (!argonSharesGoogleGroup(acc) && acc.quotas.argon !== undefined)) &&
+		(fam !== 'argon' || (!argonSharesGoogleGroup(acc) && acc.quotas.argon !== undefined && hasArgon)) &&
 		(fam !== 'anthropic' || hasClaude) &&
 		(fam !== 'openai' || hasOpenAi) &&
-		acc.enabled && !isAuthRequired && !isFamilyCooling(acc, fam, now) && activeIds[fam] === acc.id,
+		acc.enabled && !isAuthRequired && !isFamilyCooling(acc, fam, now, lowQuotaCooldown) && activeIds[fam] === acc.id,
 	);
 	const hasPinnedFamily = !inactiveInStrategy && frameFamilies.some((fam) => pinnedIds[fam] === acc.id);
 	const dotColor = accountDotColor(acc.enabled, authState, isAuthRequired, isFullyCooling);
@@ -186,7 +193,7 @@ function renderOAuthAccountCard(params: {
 	const childModels = buildAccountModelRows(acc, accountModels?.[acc.id]);
 	const canExpand = hasClaude || hasOpenAi || childModels.length > 0;
 	const renderQuotaBar = (label: string, familyKey: QuotaFamily): unknown =>
-		renderFamilyBar({ t, label, familyKey, acc, isSyncing, now, authRequired: isAuthRequired, activeIds, pinnedIds, loadingAction, unactivated, handlers });
+		renderFamilyBar({ t, label, familyKey, acc, isSyncing, now, authRequired: isAuthRequired, activeIds, pinnedIds, loadingAction, unactivated, handlers, lowQuotaCooldown });
 
 	return h('div', { key: acc.id, className: 'agy-card-hover', style: cardStyle },
 		renderCardHeader(t, acc, {
@@ -199,7 +206,7 @@ function renderOAuthAccountCard(params: {
 			renderCardWarmupNote(t, accWarmup),
 			renderBankedResetsBar(t, acc, loadingAction, handlers),
 			renderQuotaBar('Gemini', 'google'),
-			(!argonSharesGoogleGroup(acc) && hasArgon) ? renderQuotaBar('Argon', 'argon') : null,
+			(!argonSharesGoogleGroup(acc) && acc.quotas.argon !== undefined && hasArgon) ? renderQuotaBar('Argon', 'argon') : null,
 			canExpand ? h(Button, {
 				variant: 'dashed',
 				style: { color: isExpanded ? 'var(--dsw-alias-state-business-primary, #3b82f6)' : 'var(--agy-text-secondary)', padding: '3px 8px', fontSize: '11px', margin: '4px 0 2px 0', gap: '4px' },
@@ -207,7 +214,7 @@ function renderOAuthAccountCard(params: {
 			},
 				uiIcon(isExpanded ? 'chevronUp' : 'chevronDown', 10),
 				h('span', null, t((hasClaude || hasOpenAi) ? (isExpanded ? 'account.collapseOthers' : 'account.expandOthers') : (isExpanded ? 'account.collapseModels' : 'account.expandModels'))),
-				...renderCollapsedHints({ t, acc, hasClaude, hasOpenAi, isExpanded, now }),
+				...renderCollapsedHints({ t, acc, hasClaude, hasOpenAi, isExpanded, now, lowQuotaCooldown: props.lowQuotaCooldown !== false }),
 			) : null,
 			canExpand && isExpanded ? h('div', { key: 'expanded-details' },
 				hasClaude ? renderQuotaBar('Claude', 'anthropic') : null,
@@ -250,7 +257,11 @@ export function AccountsPanel(props: AccountsPanelProps): unknown {
 		delete pinnedIds.google;
 		delete activeIds.google;
 	}
-	const hasReadyOAuth = accounts.some((a) => a.enabled && accountAuthState(a) === 'healthy' && !isFamilyCooling(a, 'google', now));
+	const geminiAppOwnsGemini = props.geminiApp?.data?.enabled === true
+		&& props.geminiApp.data.active === true
+		&& (props.geminiApp.data.pool?.accounts?.length ?? 0) > 0;
+	if (geminiAppOwnsGemini) { delete activeIds.google; delete pinnedIds.google; }
+	const hasReadyOAuth = accounts.some((a) => a.enabled && accountAuthState(a) === 'healthy' && !isFamilyCooling(a, 'google', now, props.lowQuotaCooldown !== false));
 	const unifiedTotal = unified.length;
 	const isOAuthInactive = authMode === 'gemini_api_key';
 	const isKeyInactive = authMode === undefined || authMode === 'google_pool';
@@ -294,6 +305,13 @@ export function AccountsPanel(props: AccountsPanelProps): unknown {
 			pinnedIds,
 			now,
 		});
+	}),
+	...renderGeminiAppGridCards({
+		t,
+		...(props.geminiApp ? { state: props.geminiApp } : {}),
+		startIndex: unifiedTotal,
+		...(pool?.systemProxy ? { systemProxy: pool.systemProxy } : {}),
+		...(props.onShowToast ? { onShowToast: props.onShowToast } : {}),
 	}));
 }
 

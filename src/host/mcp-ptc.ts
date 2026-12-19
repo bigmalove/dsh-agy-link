@@ -1,17 +1,9 @@
-// PTC (Programmatic Tool Calling) unfolding & dispatch helpers for the reverse
-// MCP bridge. When a DSH preset runs in `mode: ptc`, `PtcExecutor.describe()`
-// collapses `options.tools` (= `step.schemas`) to `[run_code]` and rejects any
-// top-level `tools.execute()` call whose name !== 'run_code'.
-//
-// Here we:
-//  1. Unfold the real step-admitted schemas via `svc.schemas(step.agent, step.toolSet)`
-//     so `/tools` and `/call` admission see the session's actual non-deferred tools;
-//  2. Dispatch bridged calls inside PTC steps through `run_code` while keeping the
-//     `allows`-filtered `step.toolSet`, preserving host guards, pre-execute hooks,
-//     allowlist isolation, and image attachments.
-import { extractMcpContentBlocks } from './mcp-schema.ts'
+// PTC entry selection and dispatch for the reverse MCP bridge. Legacy DSH
+// exposes bindings through a filtered toolSet. Registry-based DSH exposes
+// run_code alone and authorizes its nested calls against the captured step.
+import type { MediaRefLike } from '../common/media-types.ts'
 
-export type PtcStepSchemas = Array<{ name: string; description: string; parameters: Record<string, unknown> }>
+export type PtcStepSchemas = Array<{ name: string; description: string; parameters: Record<string, unknown>; _meta?: Record<string, unknown> }>
 
 export interface PtcStepToolSet {
   view(scope?: unknown): ReadonlyMap<string, unknown>
@@ -19,12 +11,21 @@ export interface PtcStepToolSet {
 
 export interface PtcStepLike {
   agent: unknown
+  toolStep?: object
   toolSet: PtcStepToolSet
   schemas: PtcStepSchemas
 }
 
 export interface PtcToolsServiceView {
-  schemas(scope?: unknown, toolSet?: PtcStepToolSet): PtcStepSchemas
+  schemas?(scope?: unknown, toolSet?: PtcStepToolSet): PtcStepSchemas
+  getAll?(scope?: unknown): ReadonlyArray<PtcStepSchemas[number]>
+}
+
+/** Project public root entries only. Execution callbacks and registry metadata stay in DSH. */
+export function hostToolSchemas(svc: PtcToolsServiceView, agent: unknown): PtcStepSchemas {
+  if (svc.getAll) return svc.getAll(agent).map(({ name, description, parameters }) => ({ name, description, parameters }))
+  if (svc.schemas) return svc.schemas(agent)
+  throw new Error('DSH tools service has no registry or schema reader')
 }
 
 export function isPtcCollapsedSchemas(schemas: readonly { name: string }[] | undefined): boolean {
@@ -33,12 +34,34 @@ export function isPtcCollapsedSchemas(schemas: readonly { name: string }[] | und
   return Boolean(schemas && schemas.length === 1 && schemas[0]?.name === 'run_code')
 }
 
+function liveRegistryEntries(step: PtcStepLike, getAll: NonNullable<PtcToolsServiceView['getAll']>): PtcStepSchemas {
+  const pinned = step.toolSet.view(step.agent)
+  const live = new Map(getAll(step.agent).map(entry => [entry.name, entry]))
+  return step.schemas.filter(({ name }) => {
+    const entry = pinned.get(name)
+    return entry !== undefined && live.get(name) === entry
+  })
+}
+
+/** A replacement needs a new step. An intentionally filtered catalog does not. */
+export function registryGap(step: PtcStepLike, svc: PtcToolsServiceView, target?: string): boolean {
+  if (!svc.getAll || !step.schemas.length) return false
+  const live = liveRegistryEntries(step, svc.getAll.bind(svc))
+  return !live.length || (target !== undefined && step.schemas.some(t => t.name === target) && !live.some(t => t.name === target))
+}
+
+/** Only legacy toolSet hosts apply the bridge's denylist to the program's SDK bindings. */
 export function resolveStepSchemas(
   step: PtcStepLike | undefined,
   svc: PtcToolsServiceView | undefined,
 ): PtcStepSchemas {
   if (!step) return []
-  if (!isPtcCollapsedSchemas(step.schemas) || !svc) return step.schemas
+  const entries = svc?.getAll ? liveRegistryEntries(step, svc.getAll.bind(svc)) : legacySchemas(step, svc)
+  return step.toolStep || svc?.getAll ? entries.filter(tool => tool.name !== 'run_code') : entries
+}
+
+function legacySchemas(step: PtcStepLike, svc: PtcToolsServiceView | undefined): PtcStepSchemas {
+  if (!isPtcCollapsedSchemas(step.schemas) || !svc?.schemas) return step.schemas
   try {
     const unfolded = svc.schemas(step.agent, step.toolSet)
     if (Array.isArray(unfolded) && unfolded.length > 0) {
@@ -99,13 +122,18 @@ export async function runSerializedPtc<T>(
   const gate = new Promise<void>((resolve) => { release = resolve })
   const nextTail = prev.then(() => gate, () => gate)
   ptcQueues.set(key, nextTail)
+  let acquired = false
   try {
     await waitGateOrAbort(prev, signal)
     if (signal.aborted) throw signal.reason ?? new Error('aborted')
+    acquired = true
     return await fn()
   } finally {
     release()
-    if (ptcQueues.get(key) === nextTail) ptcQueues.delete(key)
+    // When the wait itself is aborted, `nextTail` stays linked behind `prev`
+    // (resolving only after the active holder finishes) so a later caller
+    // cannot run concurrently with it. WeakMap makes the residue free.
+    if (acquired && ptcQueues.get(key) === nextTail) ptcQueues.delete(key)
   }
 }
 
@@ -206,16 +234,99 @@ export function resolveBridgeCallTarget(
   }
 }
 
-export function extractBridgeContentBlocks(
-  settled: unknown,
-): Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> | undefined {
-  const direct = extractMcpContentBlocks(settled)
-  if (direct) return direct
-  const extras = (settled as { additionalContexts?: unknown } | null | undefined)?.additionalContexts
-  if (!Array.isArray(extras)) return undefined
-  for (const ctxMsg of extras) {
-    const blocks = extractMcpContentBlocks(ctxMsg)
-    if (blocks) return blocks
+export type BridgeContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+
+export type BridgeImageReader = (ref: MediaRefLike) => Promise<Uint8Array | null>
+
+const MAX_BRIDGE_IMAGES = 8
+const MAX_BRIDGE_IMAGE_BYTES = 20 * 1024 * 1024
+// Failed/oversized refs do not increment imageCount, so cap read attempts too.
+const MAX_BRIDGE_IMAGE_READS = MAX_BRIDGE_IMAGES * 2
+
+interface ImageForwardState {
+  blocks: BridgeContentBlock[]
+  hasImage: boolean
+  imageCount: number
+  totalBytes: number
+  reads: number
+  cache: Map<string, Uint8Array | null>
+  reader?: BridgeImageReader
+}
+
+function attachmentRef(block: Record<string, unknown>): MediaRefLike | null {
+  const attachment = block.attachment
+  if (!attachment || typeof attachment !== 'object' || Array.isArray(attachment)) return null
+  const ref = attachment as Partial<MediaRefLike>
+  if (typeof ref.attachmentId !== 'string' || ref.attachmentId === '') return null
+  if (typeof ref.mediaType !== 'string' || !ref.mediaType.startsWith('image/')) return null
+  return ref as MediaRefLike
+}
+
+async function appendBridgeBlocks(source: unknown, state: ImageForwardState): Promise<void> {
+  if (!Array.isArray(source)) return
+  for (const value of source) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const block = value as Record<string, unknown>
+    if (block.type === 'text' && typeof block.text === 'string') {
+      state.blocks.push({ type: 'text', text: block.text })
+      continue
+    }
+    if (block.type !== 'image' || state.imageCount >= MAX_BRIDGE_IMAGES) continue
+    if (typeof block.data === 'string' && block.data !== '') {
+      const bytes = Math.floor(block.data.length * 3 / 4)
+      if (state.totalBytes + bytes > MAX_BRIDGE_IMAGE_BYTES) continue
+      const mimeType = typeof block.mimeType === 'string' && block.mimeType !== ''
+        ? block.mimeType
+        : (typeof block.mediaType === 'string' && block.mediaType !== '' ? block.mediaType : 'image/png')
+      state.blocks.push({ type: 'image', data: block.data, mimeType })
+      state.hasImage = true
+      state.imageCount++
+      state.totalBytes += bytes
+      continue
+    }
+    const ref = attachmentRef(block)
+    if (!ref || !state.reader) continue
+    if (typeof ref.bytes === 'number' && Number.isFinite(ref.bytes) &&
+      (ref.bytes <= 0 || ref.bytes > MAX_BRIDGE_IMAGE_BYTES || state.totalBytes + ref.bytes > MAX_BRIDGE_IMAGE_BYTES)) {
+      continue
+    }
+    if (!state.cache.has(ref.attachmentId)) {
+      if (state.reads >= MAX_BRIDGE_IMAGE_READS) {
+        continue
+      }
+      state.reads += 1
+      try {
+        const data = await state.reader(ref)
+        state.cache.set(ref.attachmentId,
+          data && data.byteLength > 0 && state.totalBytes + data.byteLength <= MAX_BRIDGE_IMAGE_BYTES ? data : null)
+      } catch {
+        state.cache.set(ref.attachmentId, null)
+      }
+    }
+    const data = state.cache.get(ref.attachmentId)
+    if (!data || data.byteLength === 0 || state.totalBytes + data.byteLength > MAX_BRIDGE_IMAGE_BYTES) continue
+    state.blocks.push({ type: 'image', data: Buffer.from(data).toString('base64'), mimeType: ref.mediaType })
+    state.hasImage = true
+    state.imageCount++
+    state.totalBytes += data.byteLength
   }
-  return undefined
+}
+
+/** Resolve DSH attachment refs and inline images into MCP text/image content blocks. */
+export async function extractBridgeContentBlocks(
+  settled: unknown,
+  reader?: BridgeImageReader,
+): Promise<BridgeContentBlock[] | undefined> {
+  if (settled === null || settled === undefined) return undefined
+  const result = settled as { content?: unknown; additionalContexts?: unknown }
+  const state: ImageForwardState = { blocks: [], hasImage: false, imageCount: 0, totalBytes: 0, reads: 0, cache: new Map(), reader }
+  await appendBridgeBlocks(result.content, state)
+  if (Array.isArray(result.additionalContexts)) {
+    for (const context of result.additionalContexts) {
+      await appendBridgeBlocks((context as { content?: unknown } | null | undefined)?.content, state)
+    }
+  }
+  return state.hasImage ? state.blocks : undefined
 }
