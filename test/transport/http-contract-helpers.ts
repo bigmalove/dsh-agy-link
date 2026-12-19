@@ -166,6 +166,7 @@ export const BASE_CONFIG: Record<string, unknown> = {
   agent: '',
   stripAgySystemPrompt: true,
   stripBuiltinTools: false,
+  forwardSystemPrompt: false,
   agySettings: '',
   autoCompactOverride: '',
   useG1Credits: false,
