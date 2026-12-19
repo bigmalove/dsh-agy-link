@@ -239,6 +239,38 @@ function writeSuccessBinding(input: FinalizeInput): void {
 
 // ---- failure path ---------------------------------------------------------
 
+const SAFETY_REFUSAL_RE =
+  /\b(?:PROHIBITED_CONTENT|FINISH_REASON_SAFETY|IMAGE_SAFETY|CONTENT_FILTER|BLOCKED_REASON_SAFETY|HARM_CATEGORY_[A-Z_]+)\b|ACP prompt refused|blocked\s+(?:by|due\s+to)\s+(?:content\s+)?safety|safety\s+(?:filter|policy|settings|block|refusal)|content\s+(?:safety|moderation)\s+(?:filter|policy|block|refusal)/i
+
+/**
+ * True when the attempt ended in an upstream content-safety refusal rather than
+ * a quota/auth/transport/permission error. Such a conversation carries the
+ * refused turn on the server and must be dropped instead of resumed.
+ */
+export function isSafetyRefusalFailure(input: FinalizeInput, failure: AttemptFailure): boolean {
+  if (input.outcome.aborted) return false
+  if (
+    failure.code === Err.AUTH ||
+    failure.code === Err.RATE_LIMIT ||
+    failure.code === Err.QUOTA ||
+    failure.code === Err.NETWORK ||
+    failure.code === Err.ELIGIBILITY ||
+    failure.code === Err.CONTEXT_WINDOW_EXCEEDED
+  ) {
+    return false
+  }
+  for (let i = input.rec.length - 1; i >= 0; i--) {
+    const ev = input.rec.eventAt(i)
+    if (ev?.kind !== 'result') continue
+    if (ev.raw && typeof ev.raw === 'object' && (ev.raw as { stopReason?: unknown }).stopReason === 'refusal') {
+      return true
+    }
+    break
+  }
+  const combined = `${failure.message}\n${input.rawErrText}`
+  return SAFETY_REFUSAL_RE.test(combined)
+}
+
 function applyFailure(input: FinalizeInput, failure: AttemptFailure): void {
   rotateOnFailure(input, failure)
   persistFailureBinding(input, failure)
@@ -266,6 +298,7 @@ function rotateGeminiKeyOnFailure(input: FinalizeInput, failure: AttemptFailure)
   const shouldRotate =
     input.silentTimeout ||
     failure.code === Err.ELIGIBILITY ||
+    isSafetyRefusalFailure(input, failure) ||
     (failure.code === Err.NETWORK && !input.sharesSingleEgress())
   if (shouldRotate) {
     geminiKeys.advanceKey(account.id)
@@ -305,7 +338,7 @@ function rotateCreditsOnFailure(input: FinalizeInput, failure: AttemptFailure): 
     })
   } else if (
     !outcome.aborted
-    && (input.silentTimeout || failure.code === Err.ELIGIBILITY || failure.code === Err.AUTH || unrecog !== null || (failure.code === Err.NETWORK && !input.sharesSingleEgress()))
+    && (input.silentTimeout || failure.code === Err.ELIGIBILITY || failure.code === Err.AUTH || unrecog !== null || isSafetyRefusalFailure(input, failure) || (failure.code === Err.NETWORK && !input.sharesSingleEgress()))
   ) {
     pool.recordCreditsFailure?.(account.id, failure.message, { advanceOnly: true, useG1CreditsGlobal, family: targetFamily })
   }
@@ -394,6 +427,12 @@ function rotateOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
     }
     pool?.advanceAccount(account.id, family, input.activeModel)
   }
+  // Content-safety refusal: advance the sticky pointer without applying a
+  // cooldown so the next retry can try a different account in a multi-account
+  // pool (single-account pools are unaffected).
+  if (account && isSafetyRefusalFailure(input, failure)) {
+    pool?.advanceAccount(account.id, family, input.activeModel)
+  }
   // Account-scoped failures must not let the retry land back on the
   // account that could not serve this turn. One rotation per failure:
   //  - NETWORK / OVERLOADED: transport blip or capacity refusal. Nothing
@@ -453,6 +492,7 @@ function persistFailureBinding(input: FinalizeInput, failure: AttemptFailure): v
   const staleConversation =
     failure.code === Err.AUTH ||
     input.quotaFailover?.crossFamily === true ||
+    isSafetyRefusalFailure(input, failure) ||
     (failure.message !== '' && /conversation.*(not found|invalid|not recognized|expired|does not exist)|session.*(expired|invalid)/i.test(failure.message))
   // The run was cut mid-flight (Stop button / steer preemption / idle
   // watchdog) or aborted before it finished. agy's server-side turn has
