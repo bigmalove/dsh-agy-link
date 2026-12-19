@@ -45,6 +45,8 @@ import {
 export interface PromptPlanInput {
   bridgeServer?: string
   routingTools?: AgyGenerateOptions['tools']
+  /** 为 true 时按 CLI (`-p`) 路径规划 prompt（不使用 ACP `systemPrompt.append` 槽位）。 */
+  cli?: boolean
   options: AgyGenerateOptions
   cfg: PluginConfig
   ctx: CallContext
@@ -57,6 +59,8 @@ export interface PromptPlanInput {
 
 export interface PromptPlan extends SystemWatermarks {
   prompt: string
+  /** 通过 ACP `_meta.antigravity.systemPrompt.append` 注入的会话级系统提示词。 */
+  systemPromptAppend?: string
   /** Optional pre-turn seed prompts to feed sequentially before `prompt` (chunked overflow mode). */
   seedPrompts?: string[]
   /** Directories needed to read staged context and media. */
@@ -125,6 +129,7 @@ function prepareRoutingAndSystem(
   delta: ReturnType<typeof systemDelta> | undefined
   makeDelta: (previous?: SessionBinding) => ReturnType<typeof systemDelta>
   reservedSystemBytes: number
+  systemPromptAppend: string | undefined
 } {
   const { options, cfg, ctx } = input
   const { isAux } = ctx
@@ -141,9 +146,12 @@ function prepareRoutingAndSystem(
     forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog,
   )
   const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
+  const useAcpSlot = !input.cli && (options.agyTransport ?? cfg.transport) === 'acp' && cfg.stripAgySystemPrompt && bindingForDelta === undefined && delta !== undefined && delta.system.trim() !== ''
+  const systemPromptAppend = useAcpSlot ? delta.system : undefined
+  if (useAcpSlot && delta) delta.system = ''
   const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
   const reservedSystemBytes = utf8Bytes(routing) + utf8Bytes(prefix) + (prefix !== '' ? 4 : 0)
-  return { routing, delta, makeDelta, reservedSystemBytes }
+  return { routing, delta, makeDelta, reservedSystemBytes, systemPromptAppend }
 }
 
 /** Index of the last assistant message plus the user/tool messages after it. */
@@ -211,7 +219,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   const overflowMode = resolveOverflowMode(options, cfg)
   const bound = persistBinding ? binding : undefined
   const bindingForDelta = isAux ? bound : await prefixBinding(bound, sessionKey)
-  const { routing, delta, makeDelta, reservedSystemBytes } = prepareRoutingAndSystem(input, bindingForDelta)
+  const { routing, delta, makeDelta, reservedSystemBytes, systemPromptAppend } = prepareRoutingAndSystem(input, bindingForDelta)
   const branch = buildBranchPrompt({
     options, cfg, ctx, translateSession, isTranslateSession, isImage, binding, lastAssistantIdx, messages,
   })
@@ -292,7 +300,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   }
   const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
   return {
-    prompt, ...(seedPrompts.length > 0 ? { seedPrompts } : {}),
+    prompt, ...(systemPromptAppend ? { systemPromptAppend } : {}), ...(seedPrompts.length > 0 ? { seedPrompts } : {}),
     stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
     ...(delta ? plannedWatermarks(delta) : {}),
     currentModel, compactionNotice, newlySentImageIds, stagedImages, messages, lastAssistantIdx,

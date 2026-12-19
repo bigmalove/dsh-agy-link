@@ -156,7 +156,7 @@ export function resolveConfig(
       : base.extraArgs,
     permissionMode: asMode(get('permissionMode')) ?? base.permissionMode,
     sandbox: asBool(get('sandbox')) ?? base.sandbox,
-    agent: asString(get('agent')) ?? base.agent,
+    agent: asString(get('agent')) ?? base.agent, stripAgySystemPrompt: asBool(get('stripAgySystemPrompt')) ?? base.stripAgySystemPrompt, stripBuiltinTools: asBool(get('stripBuiltinTools')) ?? base.stripBuiltinTools,
     agySettings: asString(get('agySettings')) ?? base.agySettings,
     transport: asTransport(get('transport')) ?? base.transport,
     imageTool: asBool(get('imageTool')) ?? base.imageTool,
@@ -300,6 +300,7 @@ export function resolveConfig(
     if (sb !== undefined) cfg.sandbox = sb
   }
   if (env.DSH_AGY_AGENT !== undefined) cfg.agent = env.DSH_AGY_AGENT
+  if (env.DSH_AGY_STRIP_SYSTEM_PROMPT !== undefined) cfg.stripAgySystemPrompt = asBool(env.DSH_AGY_STRIP_SYSTEM_PROMPT) ?? cfg.stripAgySystemPrompt; if (env.DSH_AGY_STRIP_BUILTIN_TOOLS !== undefined) cfg.stripBuiltinTools = asBool(env.DSH_AGY_STRIP_BUILTIN_TOOLS) ?? cfg.stripBuiltinTools
   if (env.DSH_AGY_SETTINGS !== undefined) cfg.agySettings = env.DSH_AGY_SETTINGS
   if (env.DSH_AGY_TRANSPORT) {
     const t = asTransport(env.DSH_AGY_TRANSPORT)

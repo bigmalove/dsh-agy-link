@@ -12,7 +12,7 @@ const WARMUP_WINDOWS = new Set(['weekly', '5h', 'both'])
 const TRANSLATE_DISPLAYS = new Set(['card', 'replace'])
 
 const BOOLEAN_KEYS = new Set([
-  'enabled', 'sandbox', 'askTool', 'imageTool', 'syncAccountCustomizations', 'backgroundWakeup',
+  'enabled', 'sandbox', 'stripAgySystemPrompt', 'stripBuiltinTools', 'forwardSystemPrompt', 'askTool', 'imageTool', 'syncAccountCustomizations', 'backgroundWakeup',
   'mcpBridge', 'mcpSchemaDoctor', 'bootProbeEnabled', 'btwEnabled', 'slashCommandsEnabled', 'tslEnabled', 'cloakSystemPrompt',
   'respectExternalSignIn', 'macFileAuthOnly', 'auxNeutralWorkspace', 'builtInMediaPreviewOnly', 'enhanceMediaLinks',
   'autoWarmup', 'autoTranslate', 'translateSkipSameModel', 'translateBindConversation',

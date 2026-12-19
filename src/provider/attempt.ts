@@ -29,6 +29,7 @@ import type { RunRegistry } from '../host/run-registry.ts'
 import { StreamJsonParser } from '../host/parser.ts'
 export { StreamJsonParser }
 import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
+import { ensurePassthroughAgentFile, resolveEffectiveAgent } from '../runtime/agy/passthrough-agent.ts'
 import {
   buildStreamInputLine,
   shouldUsePromptStdin,
@@ -181,7 +182,7 @@ function serializeOpt(v: string | Record<string, unknown> | undefined): string |
 }
 
 export function resolveAttemptOverrides(options: AgyGenerateOptions, cfg: PluginConfig): Pick<AttemptInput, 'agent' | 'agySettings' | 'jsonSchema' | 'sandbox' | 'transport'> {
-  const agent = typeof options.agyAgent === 'string' ? options.agyAgent.trim() : cfg.agent.trim()
+  const agent = resolveEffectiveAgent(options.agyAgent, cfg)
   const agySettings = serializeOpt(options.agySettings) ?? serializeOpt(cfg.agySettings)
   const jsonSchema = serializeOpt(options.agyJsonSchema)
   const sandbox = options.agySandbox ?? cfg.sandbox
@@ -280,6 +281,11 @@ export function buildSpawnArgs(
   const mergedAddDirs = Array.from(
     new Set([...input.addDirs, ...(input.cfg.addDirs ?? [])].map((d) => d.trim()).filter(Boolean)),
   )
+  const effectiveAgent = resolveEffectiveAgent(input.agent, input.cfg)
+  if (effectiveAgent !== '') {
+    const accountHome = input.account?.dir && !input.account.systemHome ? input.account.dir : undefined
+    ensurePassthroughAgentFile(effectiveAgent, accountHome)
+  }
   const base = {
     prompt,
     model: activeModelForArgs,
@@ -291,7 +297,7 @@ export function buildSpawnArgs(
     extraArgs: input.cfg.extraArgs,
     addDirs: mergedAddDirs,
     sandbox: input.sandbox ?? input.cfg.sandbox,
-    ...((input.agent ?? input.cfg.agent).trim() !== '' ? { agent: (input.agent ?? input.cfg.agent).trim() } : {}),
+    ...(effectiveAgent !== '' ? { agent: effectiveAgent } : {}),
     ...(effectiveAgySettings !== undefined ? { agySettings: effectiveAgySettings } : {}),
     ...(input.jsonSchema && input.jsonSchema.trim() !== '' ? { jsonSchema: input.jsonSchema.trim() } : {}),
   }

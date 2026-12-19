@@ -305,7 +305,7 @@ export class AgyAdapter extends LlmAdapter {
     }
 
     const planPrompt = (fresh = false, cli = false) => buildPromptPlan({
-      bridgeServer: cli ? undefined : lease?.serverName, routingTools: lease?.bridgeTools, options, cfg, ctx, policy, account, model, activeModel,
+      bridgeServer: cli ? undefined : lease?.serverName, routingTools: lease?.bridgeTools, cli, options, cfg, ctx, policy, account, model, activeModel,
       deps: {
         store: this.deps.store,
         ...(this.deps.readImage === undefined ? {} : { readImage: this.deps.readImage }),

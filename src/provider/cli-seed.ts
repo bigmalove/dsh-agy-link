@@ -10,6 +10,7 @@ import { accountTokenFilePath } from '../domain/credentials/docs.ts'
 import { resolveModelSlug } from '../domain/models/parse.ts'
 import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
 import { buildStreamInputLine, startAgyProcess, stripNulBytes } from '../runtime/agy/process.ts'
+import { ensurePassthroughAgentFile, resolveEffectiveAgent } from '../runtime/agy/passthrough-agent.ts'
 import { buildAgyEnv } from '../runtime/net/account-env.ts'
 import { markRequestDone } from '../runtime/agy/reaper.ts'
 import {
@@ -57,6 +58,11 @@ async function runOneCliSeedChunk(
   }
   const chunkPrompt = stripNulBytes(chunk)
   const before = conversationId === '' ? snapshotConversations(conversationsDir) : null
+  const effectiveAgent = resolveEffectiveAgent(input.agent, cfg)
+  if (effectiveAgent !== '') {
+    const accountHome = input.account?.dir && !input.account.systemHome ? input.account.dir : undefined
+    ensurePassthroughAgentFile(effectiveAgent, accountHome)
+  }
   const args = buildAgyArgs({
     prompt: chunkPrompt,
     model,
@@ -68,7 +74,7 @@ async function runOneCliSeedChunk(
     extraArgs: cfg.extraArgs,
     addDirs: mergedAddDirs,
     sandbox: input.sandbox ?? cfg.sandbox,
-    ...((input.agent ?? cfg.agent).trim() !== '' ? { agent: (input.agent ?? cfg.agent).trim() } : {}),
+    ...(effectiveAgent !== '' ? { agent: effectiveAgent } : {}),
     ...(effectiveAgySettings !== undefined ? { agySettings: effectiveAgySettings } : {}),
     promptViaStdin: true,
   })

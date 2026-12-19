@@ -37,6 +37,9 @@ export interface StatusPayload {
 	permissionMode?: string;
 	sandbox?: boolean;
 	agent?: string;
+	stripAgySystemPrompt?: boolean;
+	stripBuiltinTools?: boolean;
+	forwardSystemPrompt?: boolean;
 	agySettings?: string;
 	transport?: 'cli' | 'acp';
 	acpStatus?: {

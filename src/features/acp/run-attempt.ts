@@ -10,6 +10,7 @@ import { readAccountCredential } from '../../domain/credentials/backup.ts'
 import { accountTokenFilePath } from '../../domain/credentials/docs.ts'
 
 import { buildAgyEnv } from '../../runtime/net/account-env.ts'
+import { prepareEffectiveAgent } from '../../runtime/agy/passthrough-agent.ts'
 import { prepareOrchestratorSettingsForAcp } from './orchestrator-prep.ts'
 import { createAttemptRecorder, type AttemptDeps, type AttemptInput, type AttemptSlot } from '../../provider/attempt.ts'
 import { isGeminiKeyAccountId } from '../../common/pool-types.ts'
@@ -449,7 +450,7 @@ export async function runAcpAttempt(
         bin: input.bin, cwd: workspaceRoot, env,
         ...(sessionKey !== '' && !input.isAux ? { sessionKey } : {}),
         ...(account ? { accountId: account.id } : {}),
-        mode: input.permissionMode, sandbox: input.sandbox ?? cfg.sandbox, agent: (input.agent ?? cfg.agent).trim(),
+        mode: input.permissionMode, sandbox: input.sandbox ?? cfg.sandbox, agent: prepareEffectiveAgent(input.agent, cfg, account?.dir && !account.systemHome ? account.dir : undefined),
         ...(procAddDirs.length > 0 ? { addDirs: procAddDirs } : {}),
         preemptAutoUpdate: cfg.suppressAgyAutoUpdate,
         ...(account?.email ? { expectedEmail: account.email } : {}),

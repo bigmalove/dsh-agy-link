@@ -28,6 +28,17 @@ export interface PluginConfig {
   sandbox: boolean
   /** Default custom agent name (`--agent`, empty = agy default). */
   agent: string
+  /**
+   * 去掉 Antigravity (`agy`) 自带的系统提示词，改用上层（DSH / 酒馆）的系统提示词。
+   * 未显式指定 `agent` 时自动托管一个 `excludeDefaultComponents: true` 的内置透传 Agent，
+   * 并将上层系统提示词转发给 `agy`（默认：true）。
+   */
+  stripAgySystemPrompt: boolean
+  /**
+   * 在开启 `stripAgySystemPrompt` 时是否同时清空 Antigravity 自带工具集。
+   * 默认 `false`（保留原生工具集）；开启后清空自带工具，方便纯对话/酒馆场景一键切换。
+   */
+  stripBuiltinTools: boolean
   /** Inline JSON object or path passed to `agy --settings`. */
   agySettings: string
   /** Execution transport: short-lived `-p` CLI or persistent `agy acp` stdio server. */

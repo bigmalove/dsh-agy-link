@@ -26,6 +26,7 @@ import {
   acquireCredentialSlot,
 } from './credential-slot.ts'
 import { detectSystemProxy } from './wincred.ts'
+import { ensurePassthroughAgentFile, resolveEffectiveAgent } from '../runtime/agy/passthrough-agent.ts'
 import { StreamJsonParser } from './parser.ts'
 import {
   ensureIsolatedKeychain,
@@ -355,7 +356,7 @@ export async function runAgyOnce(
   else if (mode !== '' && mode !== 'default') baseArgs.push('--mode', mode)
   if (req.disableSlashCommands === true) baseArgs.push('--disable-slash-commands')
   if (req.sandbox ?? cfg.sandbox) baseArgs.push('--sandbox')
-  const agent = (req.agent ?? cfg.agent).trim()
+  const agent = resolveEffectiveAgent(req.agent, cfg)
   if (agent !== '') baseArgs.push('--agent', agent)
   const effectiveModel = (req.model ?? cfg.defaultModel ?? '').trim()
   const rawAgySettings = (req.agySettings ?? cfg.agySettings).trim()
@@ -474,13 +475,13 @@ export async function runAgyOnce(
         triedTierSlots.add(slotKey)
       }
 
-      const agySettings = resolveEffectiveAgySettings({
+      const agySettings = (ensurePassthroughAgentFile(agent, account?.dir && !account.systemHome ? account.dir : undefined), resolveEffectiveAgySettings({
         activeModel: effectiveModel,
         cfg,
         routeTier,
         ...(rawAgySettings !== '' ? { agySettings: rawAgySettings } : {}),
         ...(account !== undefined ? { account } : {}),
-      })
+      }))
       const attemptArgs = [
         ...baseArgs,
         ...(agySettings !== undefined ? ['--settings', agySettings] : []),

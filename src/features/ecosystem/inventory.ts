@@ -2,6 +2,7 @@
 // Secret values (MCP env vars, tokens) are never included in the returned snapshot.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
+import { isManagedPassthroughAgent } from '../../runtime/agy/passthrough-agent.ts'
 import type {
   EcosystemAgent,
   EcosystemMcpServer,
@@ -357,8 +358,10 @@ function scanAgentsDir(dir: string, source: 'global' | 'workspace', out: Ecosyst
         }
         if (isFile && extname(ent.name).toLowerCase() === '.md') {
           const meta = parseMarkdownFrontmatter(readFileSync(pCandidate, 'utf8'))
+          const name = meta.name || ent.name.replace(/\.md$/i, '')
+          if (isManagedPassthroughAgent(name)) continue
           out.push({
-            name: meta.name || ent.name.replace(/\.md$/i, ''),
+            name,
             description: meta.description || '',
             source,
             path: pCandidate,
@@ -367,8 +370,10 @@ function scanAgentsDir(dir: string, source: 'global' | 'workspace', out: Ecosyst
           const p = join(pCandidate, 'agent.md')
           if (existsSync(p)) {
             const meta = parseMarkdownFrontmatter(readFileSync(p, 'utf8'))
+            const name = meta.name || ent.name
+            if (isManagedPassthroughAgent(name)) continue
             out.push({
-              name: meta.name || ent.name,
+              name,
               description: meta.description || '',
               source,
               path: p,

@@ -48,11 +48,13 @@ export async function rebuildAcpSession(opts: {
       '\nThe persistent ACP session was reset; a new one was created with the conversation history carried over.',
   })
   const previousDirs = input.addDirs
+  const previousSystemPromptAppend = input.systemPromptAppend
   if (input.freshPromptPlan) {
     const fresh = await input.freshPromptPlan()
     Object.assign(input, {
       prompt: fresh.prompt, seedPrompts: fresh.seedPrompts, addDirs: fresh.addDirs, stagedImages: fresh.stagedImages,
       newlySentImageIds: fresh.newlySentImageIds,
+      ...(fresh.systemPromptAppend ? { systemPromptAppend: fresh.systemPromptAppend } : {}),
       systemWatermarks: plannedWatermarks(fresh),
     })
   } else {
@@ -60,7 +62,8 @@ export async function rebuildAcpSession(opts: {
   }
   let sid = previousSid
   const cwdChanged = opts.openedCwd !== undefined && opts.openedCwd !== workspaceRoot
-  if (cwdChanged || input.addDirs.some(dir => !previousDirs.includes(dir))) {
+  const systemPromptChanged = Boolean(input.systemPromptAppend && input.systemPromptAppend !== previousSystemPromptAppend)
+  if (cwdChanged || systemPromptChanged || input.addDirs.some(dir => !previousDirs.includes(dir))) {
     // Close the abandoned initial session before reopening with expanded addDirs.
     if (proc.closeSessionConfirmed) {
       if (!await proc.closeSessionConfirmed(previousSid)) throw new AcpSessionHandoffError('Rebuild close unconfirmed')

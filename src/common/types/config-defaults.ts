@@ -9,7 +9,7 @@ export function defaultConfig(): PluginConfig {
     extraArgs: [],
     permissionMode: 'skip',
     sandbox: false,
-    agent: '',
+    agent: '', stripAgySystemPrompt: true, stripBuiltinTools: false,
     agySettings: '',
     // ACP is the default transport (resident `agy acp` process); pre-stream failure falls back to `-p` CLI.
     transport: 'acp',
@@ -40,7 +40,7 @@ export function defaultConfig(): PluginConfig {
     maxConcurrent: 0,
     contextWindowDefault: 1_048_576,
     maxTokensDefault: 65_536,
-    forwardSystemPrompt: false,
+    forwardSystemPrompt: true,
     auxNeutralWorkspace: true,
     cloakSystemPrompt: true,
     digestMaxChars: 8_000,

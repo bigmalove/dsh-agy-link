@@ -7,6 +7,7 @@ import type { ManagedAccount, ModelFamily, RouteTier } from '../common/pool-type
 import { Err, type PluginConfig } from '../common/types.ts'
 import type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 import { resolveAttemptOverrides, waitForRunSettle, type AttemptDeps, type AttemptInput } from '../provider/attempt.ts'
+import { resolveEffectiveAgent } from '../runtime/agy/passthrough-agent.ts'
 import type { CallContext } from '../provider/call-context.ts'
 import type { FailoverBudget } from '../provider/failover-budget.ts'
 import type { StatusNoticeBlock } from '../provider/notices.ts'
@@ -351,7 +352,7 @@ export function buildAttemptDispatch(opts: {
       ctx.permissionMode,
       options.agyTransport ?? cfg.transport,
       options.agySandbox ?? cfg.sandbox,
-      options.agyAgent ?? cfg.agent,
+      resolveEffectiveAgent(options.agyAgent, cfg),
       cfg.mcpBridgeScope,
       cfg.mcpToolAllowlist,
     ])),
@@ -367,6 +368,7 @@ export function buildAttemptDispatch(opts: {
     isBackgroundAux: ctx.isCompaction || ctx.isTitle || ctx.isReview || ctx.isCustomAux,
     account: opts.account,
     prompt: opts.prompt,
+    ...(opts.plan.systemPromptAppend ? { systemPromptAppend: opts.plan.systemPromptAppend } : {}),
     ...(opts.plan.seedPrompts?.length ? { seedPrompts: opts.plan.seedPrompts } : {}),
     model: opts.model,
     activeModel: opts.activeModel,
@@ -377,8 +379,8 @@ export function buildAttemptDispatch(opts: {
     messages: options.messages,
     newlySentImageIds: opts.plan.newlySentImageIds,
     systemWatermarks: plannedWatermarks(opts.plan),
-    freshPromptPlan: cfg.forwardSystemPrompt || opts.hostToolMode || opts.plan.nextSnapshotHashes ? () => opts.planPrompt(true) : undefined,
-    cliPromptPlan: opts.lease && cfg.mcpConfigScope === 'acp' && (options.agyTransport ?? cfg.transport) === 'acp'
+    freshPromptPlan: cfg.forwardSystemPrompt || cfg.stripAgySystemPrompt || opts.hostToolMode || opts.plan.nextSnapshotHashes ? () => opts.planPrompt(true) : undefined,
+    cliPromptPlan: ((opts.lease && cfg.mcpConfigScope === 'acp') || Boolean(opts.plan.systemPromptAppend)) && (options.agyTransport ?? cfg.transport) === 'acp'
       ? (fresh) => opts.planPrompt(fresh, true) : undefined,
     ...(opts.plan.stagedImages.length > 0 ? { stagedImages: opts.plan.stagedImages } : {}),
     sessionAccountKey: opts.plan.sessionAccountKey,
