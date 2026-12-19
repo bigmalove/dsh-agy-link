@@ -23,6 +23,7 @@ import { buildPromptPlan } from '../../src/provider/prompt.ts'
 import { bindingWatermarks, resolvePromptBinding } from '../../src/provider/prompt-binding.ts'
 import { buildDigest, textOf } from '../../src/provider/prompt-text.ts'
 import { buildPromptFailure } from '../../src/features/acp/prompt-failure.ts'
+import { stageMedia } from '../../src/host/media.ts'
 
 test('host-tool-handoff resolves forced toolChoice, explicit handoffTools, and prompt hint', () => {
   const submitTool = { name: 'submit_story', description: 'submit', parameters: { type: 'object' } }
@@ -433,5 +434,92 @@ test('hostStepTools exposes helper tools for normal /call without diluting submi
   } finally {
     lease.close()
     await bridge.close()
+  }
+})
+
+test('agyFileAttachmentTool routes non-image files to host MCP tool without staging for built-in read_file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-agy-file-tool-'))
+  try {
+    let readCalled = 0
+    const res = await stageMedia({
+      dir,
+      key: 'sess-file-tool',
+      items: [{
+        attachmentId: 'sha256:09377b89',
+        name: 'novel.txt',
+        mediaType: 'text/plain',
+        bytes: 4_374_024,
+      }],
+      readMedia: async () => {
+        readCalled += 1
+        return new Uint8Array([1, 2, 3])
+      },
+      maxImageBytes: 1024,
+      maxFileBytes: 1024,
+      fileAttachmentTool: 'tavern_read_attachment',
+    })
+    assert.equal(readCalled, 0)
+    assert.equal(res.staged.length, 0)
+    assert.deepEqual(res.stagedIds, ['sha256:09377b89'])
+    assert.match(res.promptSuffix, /tavern_read_attachment/)
+    assert.match(res.promptSuffix, /action="search"/)
+    assert.match(res.promptSuffix, /Do NOT use AGY built-in read_file/)
+    assert.doesNotMatch(res.promptSuffix, /exceeds mediaMaxFileBytes/)
+    assert.doesNotMatch(res.promptSuffix, /staged at /)
+
+    const store = new SessionStore(join(dir, 'sessions.json'))
+    const plan = await buildPromptPlan({
+      bridgeServer: 'dsh_bridge_8888',
+      options: {
+        provider: 'antigravity',
+        model: 'gemini-helium',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: '检索小说里某段剧情' },
+            { type: 'file', attachment: { attachmentId: 'sha256:09377b89', name: 'novel.txt', bytes: 4_374_024 } },
+          ],
+        } as unknown as Message],
+        tools: [{ name: 'tavern_read_attachment', description: 'read attachment', parameters: { type: 'object' } }],
+        hostStepTools: ['tavern_read_attachment'],
+        agyFileAttachmentTool: 'tavern_read_attachment',
+      },
+      cfg: { ...defaultConfig(), mcpBridge: true, forwardSystemPrompt: false },
+      ctx: {
+        cfg: defaultConfig(),
+        bin: '/bin/agy',
+        purpose: 'chat',
+        isReview: false,
+        isTitle: false,
+        isCompaction: false,
+        isTranslate: false,
+        isImage: false,
+        isCustomAux: false,
+        isAux: false,
+        translateSession: null,
+        isTranslateSession: false,
+        permissionMode: 'skip',
+        sessionKey: 'sess-file-tool',
+        workspaceRoot: dir,
+        neutralAuxWorkspace: false,
+        isCodeMode: false,
+        hasToolSupport: false,
+      },
+      policy: { aux: false, pinLowEffort: false, mirrorTools: true, persistBinding: () => true },
+      account: undefined,
+      model: 'gemini-helium',
+      activeModel: 'gemini-helium',
+      deps: {
+        store,
+        getActiveRun: () => undefined,
+        recentlyCompactedSessions: new Map(),
+        deliverContext: async (d) => d,
+      },
+    })
+    assert.match(plan.prompt, /For user-attached non-image files, always use DSH MCP tool `tavern_read_attachment`/)
+    assert.match(plan.prompt, /do NOT use AGY built-in read_file on them/)
+    assert.match(plan.prompt, /\[file attached: "novel\.txt"/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

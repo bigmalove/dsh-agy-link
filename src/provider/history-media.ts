@@ -14,12 +14,22 @@ import { defaultMediaDir, stageMedia } from '../host/media.ts'
 import type { SessionBinding } from '../host/sessions.ts'
 import { collectMediaRefs, collectUnsentMediaRefs, isToolResultMessage } from './prompt-text.ts'
 
+/** Helper text for routing staged context/images vs host-managed file attachments. */
+export function stagedAttachmentRoutingHint(fileAttachmentTool?: string): string {
+  const fileTool = typeof fileAttachmentTool === 'string' ? fileAttachmentTool.trim() : ''
+  return fileTool !== ''
+    ? ` Only for exact context-transfer archive files or images staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. For user-attached non-image files, always use DSH MCP tool \`${fileTool}\` (prefer action="search" with query, then action="read" with offset/limit) — do NOT use AGY built-in read_file on them. Do not browse adjacent files.`
+    : ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
+}
+
 export interface StageHistoricalMediaInput {
   cfg: PluginConfig
   sessionKey: string
   messages: readonly Message[]
   alreadySentIds: readonly string[]
   readImage?: (ref: ImageRefLike) => Promise<Uint8Array | null>
+  /** Host MCP tool that owns non-image file attachments. */
+  fileAttachmentTool?: string
 }
 
 export interface StageHistoricalMediaResult {
@@ -35,7 +45,8 @@ export interface StageHistoricalMediaResult {
 export async function stageHistoricalAttachments(
   input: StageHistoricalMediaInput,
 ): Promise<StageHistoricalMediaResult> {
-  const { cfg, sessionKey, messages, alreadySentIds, readImage } = input
+  const { cfg, sessionKey, messages, alreadySentIds, readImage, fileAttachmentTool } = input
+  const fileTool = typeof fileAttachmentTool === 'string' ? fileAttachmentTool.trim() : ''
   const sent = new Set(alreadySentIds)
   const seen = new Set<string>()
   const historicalImages = new Set<string>()
@@ -45,7 +56,7 @@ export async function stageHistoricalAttachments(
   for (const m of messages) {
     if (m === undefined || m.role !== 'user' || isToolResultMessage(m)) continue
     const msgRefs: MediaRefLike[] = []
-    collectMediaRefs(m, msgRefs)
+    collectMediaRefs(m, msgRefs, fileTool !== '')
     for (const r of msgRefs) {
       const id = r.attachmentId
       if (typeof id !== 'string' || id === '' || sent.has(id)) continue
@@ -65,7 +76,7 @@ export async function stageHistoricalAttachments(
 
   const attachmentsByMessage = new Map<Message, string[]>()
   if (refs.length === 0) return { attachmentsByMessage, stagedDir: null, stagedIds: [...historicalImages] }
-  if (!readImage && refs.every((r) => r.data === undefined && r.path === undefined)) {
+  if (!fileTool && !readImage && refs.every((r) => r.data === undefined && r.path === undefined)) {
     return { attachmentsByMessage, stagedDir: null, stagedIds: [...historicalImages] }
   }
 
@@ -79,6 +90,7 @@ export async function stageHistoricalAttachments(
     maxItems: cfg.mediaMaxImages,
     maxImageBytes: cfg.mediaMaxBytes,
     maxFileBytes: cfg.mediaMaxFileBytes,
+    ...(fileTool !== '' ? { fileAttachmentTool: fileTool } : {}),
   })
 
   for (const item of res.staged) {
@@ -89,6 +101,18 @@ export async function stageHistoricalAttachments(
       const list = attachmentsByMessage.get(owner)
       if (list === undefined) attachmentsByMessage.set(owner, [line])
       else list.push(line)
+    }
+  }
+  if (fileTool !== '') {
+    for (const r of refs) {
+      if (r.mediaType.startsWith('image/')) continue
+      const sizeNote = typeof r.bytes === 'number' ? `, ${r.bytes} bytes` : ''
+      const line = `[earlier file attachment: "${r.name ?? r.attachmentId}" (${r.mediaType}${sizeNote}) — access via DSH MCP tool \`${fileTool}\` (action="search" / action="read"); do NOT use AGY built-in read_file.]`
+      for (const owner of ownerById.get(r.attachmentId) ?? []) {
+        const list = attachmentsByMessage.get(owner)
+        if (list === undefined) attachmentsByMessage.set(owner, [line])
+        else list.push(line)
+      }
     }
   }
 
@@ -110,6 +134,8 @@ export interface StageLiveMediaInput {
   extraSentIds: readonly string[]
   prompt: string
   readImage?: (ref: ImageRefLike) => Promise<Uint8Array | null>
+  /** Host MCP tool that owns non-image file attachments. */
+  fileAttachmentTool?: string
 }
 
 export interface StageLiveMediaResult {
@@ -127,15 +153,16 @@ export interface StageLiveMediaResult {
  * are not re-presented as brand-new current-turn attachments.
  */
 export async function stageLivePromptMedia(input: StageLiveMediaInput): Promise<StageLiveMediaResult> {
-  const { cfg, sessionKey, messages, trailingUser, lastAssistantIdx, binding, extraSentIds, readImage } = input
+  const { cfg, sessionKey, messages, trailingUser, lastAssistantIdx, binding, extraSentIds, readImage, fileAttachmentTool } = input
+  const fileTool = typeof fileAttachmentTool === 'string' ? fileAttachmentTool.trim() : ''
   let prompt = input.prompt
   const sentIds = extraSentIds.length > 0
     ? [...(binding?.sentImageIds ?? []), ...extraSentIds]
     : (binding?.sentImageIds ?? [])
   const fromIdx = Math.max(binding?.lastMessageCount ?? 0, lastAssistantIdx + 1)
-  const mediaRefs = collectUnsentMediaRefs(messages, trailingUser, fromIdx, sentIds)
+  const mediaRefs = collectUnsentMediaRefs(messages, trailingUser, fromIdx, sentIds, fileTool !== '')
   if (mediaRefs.length === 0) return { prompt, stagedDir: null, stagedIds: [], stagedImages: [] }
-  if (!readImage && mediaRefs.every((r) => r.data === undefined && r.path === undefined)) {
+  if (!fileTool && !readImage && mediaRefs.every((r) => r.data === undefined && r.path === undefined)) {
     return { prompt, stagedDir: null, stagedIds: [], stagedImages: [] }
   }
 
@@ -149,9 +176,12 @@ export async function stageLivePromptMedia(input: StageLiveMediaInput): Promise<
     maxItems: cfg.mediaMaxImages,
     maxImageBytes: cfg.mediaMaxBytes,
     maxFileBytes: cfg.mediaMaxFileBytes,
+    ...(fileTool !== '' ? { fileAttachmentTool: fileTool } : {}),
   })
   if (res.promptSuffix !== '') {
-    const onlyAttachmentsHint = '[Inspect the staged attachments using their indicated AGY built-in readers and assist the user.]'
+    const onlyAttachmentsHint = fileTool !== ''
+      ? `[Inspect the attached files using DSH MCP tool \`${fileTool}\` (or view_file for images) and assist the user.]`
+      : '[Inspect the staged attachments using their indicated AGY built-in readers and assist the user.]'
     prompt = prompt === '' ? (res.promptSuffix + '\n\n' + onlyAttachmentsHint) : (prompt + '\n\n' + res.promptSuffix)
   }
   return {

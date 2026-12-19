@@ -247,13 +247,13 @@ export function isMemorySnapshotMessage(m: Message): boolean {
 
 const MULTIMODAL_BLOCK_TYPES = new Set(['image', 'file', 'document', 'pdf', 'audio', 'video', 'attachment'])
 
-function mediaRefFromBlock(b: UnknownBlock): MediaRefLike | null {
+function mediaRefFromBlock(b: UnknownBlock, includeAllFiles = false): MediaRefLike | null {
   const att = b.attachment && typeof b.attachment === 'object' ? (b.attachment as Record<string, unknown>) : null
   const src = att ?? (b as Record<string, unknown>)
   const rawType = typeof src.mediaType === 'string' ? src.mediaType : (typeof src.mimeType === 'string' ? src.mimeType : '')
-  const fallbackType = b.type === 'pdf' ? 'application/pdf' : ''
+  const fallbackType = b.type === 'pdf' ? 'application/pdf' : (includeAllFiles ? 'application/octet-stream' : '')
   const mediaType = rawType || fallbackType
-  if (mediaType === '' || mediaKindFor(mediaType) === null) return null
+  if (mediaType === '' || (!includeAllFiles && mediaKindFor(mediaType) === null)) return null
   const rawPath = typeof src.path === 'string' ? src.path : undefined
   const rawName = typeof src.name === 'string' ? src.name : undefined
   const id = typeof src.attachmentId === 'string' && src.attachmentId !== ''
@@ -293,7 +293,7 @@ function collectImageRefs(m: Message, out: ImageRefLike[]): void {
   walk(m.content as readonly unknown[] | undefined)
 }
 
-export function collectMediaRefs(m: Message, out: MediaRefLike[]): void {
+export function collectMediaRefs(m: Message, out: MediaRefLike[], includeAllFiles = false): void {
   const walk = (blocks: readonly unknown[] | undefined): void => {
     for (const raw of blocks ?? []) {
       const b = raw as UnknownBlock | undefined
@@ -301,7 +301,7 @@ export function collectMediaRefs(m: Message, out: MediaRefLike[]): void {
       if (b.type === 'tool-result' && Array.isArray(b.content)) {
         walk(b.content)
       } else if (typeof b.type === 'string' && MULTIMODAL_BLOCK_TYPES.has(b.type)) {
-        const ref = mediaRefFromBlock(b)
+        const ref = mediaRefFromBlock(b, includeAllFiles)
         if (ref !== null) out.push(ref)
       }
     }
@@ -322,13 +322,14 @@ export function collectUnsentMediaRefs(
   trailingUser: readonly Message[],
   fromIdx: number,
   sentIds: readonly string[],
+  includeAllFiles = false,
 ): MediaRefLike[] {
   const sent = new Set(sentIds)
   const seen = new Set<string>()
   const out: MediaRefLike[] = []
   const push = (m: Message): void => {
     const refs: MediaRefLike[] = []
-    collectMediaRefs(m, refs)
+    collectMediaRefs(m, refs, includeAllFiles)
     for (const r of refs) {
       const id = r.attachmentId
       if (typeof id !== 'string' || id === '' || sent.has(id) || seen.has(id)) continue

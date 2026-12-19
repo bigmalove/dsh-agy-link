@@ -96,22 +96,32 @@ export async function stageMedia(opts: {
   maxItems?: number
   maxImageBytes: number
   maxFileBytes: number
+  /** Host MCP tool that owns non-image file attachments (skip staging and built-in read_file hints). */
+  fileAttachmentTool?: string
 }): Promise<StageResult> {
   const staged: StagedImage[] = []
   const stagedIds: string[] = []
   const lines: string[] = []
   let skipped = 0
+  let dirCreated = false
+  const fileTool = typeof opts.fileAttachmentTool === 'string' ? opts.fileAttachmentTool.trim() : ''
   const budget = Math.max(0, opts.maxItems ?? 8)
   if (budget > 0 && opts.items.length > 0) {
-    await mkdir(opts.dir, { recursive: true })
     for (const ref of opts.items) {
+      const normType = normalizeMediaType(ref.mediaType)
+      const kind = mediaKindFor(normType)
+      const label = ref.name ?? ref.attachmentId
+      if (kind !== 'image' && fileTool !== '') {
+        const sizeNote = typeof ref.bytes === 'number' ? `, ${ref.bytes} bytes` : ''
+        const displayKind = kind ?? 'file'
+        stagedIds.push(ref.attachmentId)
+        lines.push(`[${displayKind} attached: "${label}" (${normType}${sizeNote}) — access this attachment using DSH MCP tool \`${fileTool}\` (prefer action="search" with query, then action="read" with offset/limit). Do NOT use AGY built-in read_file on it.]`)
+        continue
+      }
       if (staged.length >= budget) {
         skipped += opts.items.length - staged.length - skipped
         break
       }
-      const normType = normalizeMediaType(ref.mediaType)
-      const kind = mediaKindFor(normType)
-      const label = ref.name ?? ref.attachmentId
       if (kind === null) {
         skipped++
         lines.push('[attachment skipped: "' + label + '" unsupported type ' + ref.mediaType + ']')
@@ -134,6 +144,10 @@ export async function stageMedia(opts: {
         skipped++
         lines.push('[' + kind + ' skipped: "' + label + '" exceeds ' + capLabel + ']')
         continue
+      }
+      if (!dirCreated) {
+        await mkdir(opts.dir, { recursive: true })
+        dirCreated = true
       }
       const path = stagedPath(opts.dir, opts.key, ref.attachmentId, normType)
       await writeFile(path, data)

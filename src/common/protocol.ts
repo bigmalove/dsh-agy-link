@@ -75,6 +75,8 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
   hostHandoffTools?: readonly string[]
   /** Host tool names exposed on the step-scoped MCP bridge for normal execution without aborting the agy turn. */
   hostStepTools?: readonly string[]
+  /** When set, route user-attached non-image files to this host MCP tool instead of staging them for AGY built-in `read_file`. */
+  agyFileAttachmentTool?: string
   /**
    * Conversation branch/generation label (DSH Tavern story branches). The
    * binding is stored under `<sessionId>#lin:<label>` while `options.sessionId`

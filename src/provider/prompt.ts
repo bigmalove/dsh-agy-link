@@ -22,7 +22,7 @@ import type { CallContext } from './call-context.ts'
 import { buildCompactionPrompt } from './compaction-prompt.ts'
 import { toolCallIdOf } from './continuation.ts'
 import { ASK_BRIDGE_PREFIX, askAnswerPrompt, askQuestionsOfCall } from '../host/dsh-ask.ts'
-import { stageHistoricalAttachments, stageLivePromptMedia } from './history-media.ts'
+import { stagedAttachmentRoutingHint, stageHistoricalAttachments, stageLivePromptMedia } from './history-media.ts'
 import { plannedWatermarks, systemDelta, systemPrefix, type SystemWatermarks } from './system-budget.ts'
 import { deliverSystemPrompt } from './system-delivery.ts'
 import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-slash.ts'
@@ -104,7 +104,7 @@ function bridgeRouting({ bridgeServer: server, routingTools, cfg, options, ctx }
     const labels = colliding.map(({ tool, name }) => tool.name === name ? name : `${tool.name} (MCP name ${name})`)
     hint += ` For workspace operations with ${labels.join(', ')}, you MUST use MCP server ${server}. Never call AGY's same-named built-in tools for these operations.`
   }
-  hint += ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
+  hint += stagedAttachmentRoutingHint(options.agyFileAttachmentTool)
   return { hint: hint + '\n\n', skill: exposed.some(({ tool }) => tool.name === 'skill') }
 }
 
@@ -235,10 +235,11 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   let historicalStagedIds: string[] = []
   let coveredHistory = false
   let seedPrompts: string[] = []
+  const fileAttachmentTool = options.agyFileAttachmentTool?.trim() || undefined
   if (branch.digest !== 'none') {
     const digestRes = await applyContextDigest({
       mode: branch.digest, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps,
-      overflowMode,
+      overflowMode, fileAttachmentTool,
       systemReservedBytes: overflowMode === 'chunked' || overflowMode === 'archive' ? reservedSystemBytes + slashBytes : 0,
     })
     prompt = digestRes.prompt
@@ -246,14 +247,13 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     coveredHistory = digestRes.coveredHistory
     seedPrompts = digestRes.seedPrompts
   }
-
   const newlySentImageIds: string[] = [...historicalStagedIds]
   const stagedImages: Array<{ path: string; mediaType: string }> = []
   let liveMedia = false
   if (!isAux) {
     const staged = await stageLivePromptMedia({
       cfg, sessionKey, messages, trailingUser, lastAssistantIdx, binding,
-      coveredHistory, extraSentIds: historicalStagedIds, prompt,
+      coveredHistory, extraSentIds: historicalStagedIds, prompt, fileAttachmentTool,
       ...(deps.readImage ? { readImage: deps.readImage } : {}),
     })
     liveMedia = staged.prompt !== prompt
@@ -479,6 +479,7 @@ interface DigestInput {
   overflowMode: EffectiveOverflowMode
   /** Bytes reserved on the final turn for system instructions, routing, and slash framing. */
   systemReservedBytes: number
+  fileAttachmentTool?: string | undefined
 }
 
 /**
@@ -532,7 +533,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
   coveredHistory: boolean
   seedPrompts: string[]
 }> {
-  const { mode, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps, overflowMode } = input
+  const { mode, cfg, ctx, binding, messages, lastAssistantIdx, prompt, stagedDirs, deps, overflowMode, fileAttachmentTool } = input
   if (mode === 'first') {
     const hist = !ctx.isAux && lastAssistantIdx >= 0
       ? await stageHistoricalAttachments({
@@ -541,6 +542,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
           messages: messages.slice(0, lastAssistantIdx + 1),
           alreadySentIds: [],
           ...(deps.readImage ? { readImage: deps.readImage } : {}),
+          ...(fileAttachmentTool ? { fileAttachmentTool } : {}),
         })
       : { attachmentsByMessage: new Map(), stagedDir: null, stagedIds: [] }
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
@@ -574,6 +576,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
           messages: span,
           alreadySentIds: binding.sentImageIds ?? [],
           ...(deps.readImage ? { readImage: deps.readImage } : {}),
+          ...(fileAttachmentTool ? { fileAttachmentTool } : {}),
         })
       : { attachmentsByMessage: new Map(), stagedDir: null, stagedIds: [] }
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
