@@ -47,6 +47,16 @@ function uiAndCommandFlags(cfg: ReturnType<HostServices['getConfig']>) {
   }
 }
 
+const sanitizedCatalogCache = new WeakMap<readonly unknown[], Array<{ id: string; name: string; efforts: string[] }>>()
+
+function cachedSanitizedEntries(models: readonly unknown[]): Array<{ id: string; name: string; efforts: string[] }> {
+  const hit = sanitizedCatalogCache.get(models)
+  if (hit) return hit
+  const computed = sanitizeCatalogEntries(models as Parameters<typeof sanitizeCatalogEntries>[0]).entries
+  sanitizedCatalogCache.set(models, computed)
+  return computed
+}
+
 function collectAccountModels(
   catalog: HostServices['catalog'],
   accounts: readonly { id: string }[],
@@ -56,7 +66,7 @@ function collectAccountModels(
   for (const acc of accounts) {
     const accCat = catalog.getAccountCatalog(acc.id)
     if (accCat && accCat.source === 'discovered' && accCat.models.length > 0) {
-      out[acc.id] = sanitizeCatalogEntries(accCat.models).entries
+      out[acc.id] = cachedSanitizedEntries(accCat.models)
     }
   }
   return out
@@ -141,6 +151,8 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           : buildGeminiKeyPoolView(readGeminiKeyPoolSnapshot(), maskGeminiApiKey)
         const safeGeminiBaseUrl = cfg.geminiBaseUrl ? (maskHttpUrl(cfg.geminiBaseUrl) ?? cfg.geminiBaseUrl) : cfg.geminiBaseUrl
         const activeKeySummary = geminiKeyPool.keys.find((k) => k.id === (geminiKeyPool.activeKeyId ?? geminiKeyPool.resolvedActiveKeyId)) ?? geminiKeyPool.keys[0]
+        const keyConfigured = geminiKeyPool.keys.length > 0 || hasGeminiApiKey()
+        const keyMasked = activeKeySummary?.masked || (keyConfigured ? maskGeminiApiKey(readGeminiApiKey()) : '')
         sendJsonWithEtag(req, res as RawRes, 200, {
           plugin: 'dsh-agy-link',
           bin: bin(),
@@ -160,8 +172,8 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           overflowContextMode: cfg.overflowContextMode,
           geminiBaseUrl: safeGeminiBaseUrl,
           geminiApiKey: {
-            configured: geminiKeyPool.keys.length > 0 || hasGeminiApiKey(),
-            masked: activeKeySummary?.masked || maskGeminiApiKey(readGeminiApiKey()),
+            configured: keyConfigured,
+            masked: keyMasked,
             baseUrl: safeGeminiBaseUrl,
           },
           geminiKeyPool,
