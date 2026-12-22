@@ -355,6 +355,7 @@ export function buildAttemptDispatch(opts: {
       resolveEffectiveAgent(options.agyAgent, cfg),
       cfg.mcpBridgeScope,
       cfg.mcpToolAllowlist,
+      ...(cfg.mcpNativeWeb ? ['native-web'] : []),
     ])),
     ...(opts.lease?.sealTurn ? { bridgeTurn: opts.lease.sealTurn() } : {}),
     ...(opts.hostToolMode ? { forceAcpMcpBridge: true, hostToolMode: true } : {}),
