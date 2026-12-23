@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { stateDir } from './common/config.ts'
 import { runBootHygiene } from './host/boot-hygiene.ts'
 import { scheduleBootMaintenance, sweepDiagnosticsAsync, sweepOldCrashesAsync } from './host/boot-maintenance.ts'
+import type { SweepRun } from './common/dir-sweep.ts'
 import { sweepContextTransfers } from './provider/context-transfer-file.ts'
 import { observeBridgeAssemblies } from './host/bridge-steps.ts'
 import { teardownBridgeState } from './host/mcp-bridge.ts'
@@ -28,7 +29,7 @@ import {
 } from './host/plugin-wiring.ts'
 import { createQuotaPoller } from './host/quota-poller.ts'
 import { handleRoutingConfigChange } from './host/routing-sync.ts'
-import { createHostServices } from './host/services.ts'
+import { createHostServices, type HostServices } from './host/services.ts'
 import { runMacKeychainHygieneAsync } from './runtime/agy/keychain-async.ts'
 import { warmSystemProxyAsync } from './runtime/net/system-proxy.ts'
 import { registerRoutes, type WebServerLike } from './transport/http/router.ts'
@@ -36,6 +37,39 @@ import { registerRoutes, type WebServerLike } from './transport/http/router.ts'
 export const name = 'dsh-agy-link'
 // webServer and tools are optional: the plugin loads headless too.
 export const inject = ['llm', 'commands']
+
+function bootMaintenanceOptions(
+  services: HostServices,
+  getConfig: HostServices['getConfig'],
+  log: HostServices['log'],
+) {
+  return {
+    accounts: () => services.pool.getAccounts(),
+    sweepStaging: () => services.pool.sweepStaleStaging(),
+    sweepLogs: () => services.pool.sweepOldLogs(getConfig().logRetentionDays),
+    sweepStagingAsync: (run: SweepRun) =>
+      services.pool.sweepStaleStagingAsync(run),
+    sweepLogsAsync: (run: SweepRun) =>
+      services.pool.sweepOldLogsAsync(getConfig().logRetentionDays, run),
+    sweepContextTransfersAsync: () => sweepContextTransfers(),
+    sweepCrashesAsync: async (run: SweepRun, now: number) => {
+      const maxAgeMs = Math.max(1, getConfig().logRetentionDays) * 86_400_000
+      let removed = await sweepOldCrashesAsync(homedir(), run, now, maxAgeMs)
+      for (const acc of services.pool.getAccounts()) {
+        if (run.stopped) break
+        if (acc.dir && acc.systemHome !== true) {
+          removed += await sweepOldCrashesAsync(acc.dir, run, now, maxAgeMs)
+        }
+      }
+      return removed
+    },
+    sweepDiagnosticsAsync: (run: SweepRun, now: number) =>
+      sweepDiagnosticsAsync(join(stateDir(), 'diagnostics'), run, now, Math.max(1, getConfig().logRetentionDays) * 86_400_000),
+    ...(getConfig().syncAccountCustomizations ? { syncEcosystem: () => services.ecosystem?.syncAllAsync() } : {}),
+    log,
+    reapOrphans: getConfig().reapOrphanMcp,
+  }
+}
 
 export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): void {
   void warmSystemProxyAsync()
@@ -56,30 +90,7 @@ export function apply(ctx: Context, entryConfig: Record<string, unknown> = {}): 
     ctx.effect(() => () => clearTimeout(kcTimer))
   }
 
-  const stopBootMaintenance = scheduleBootMaintenance({
-    accounts: () => services.pool.getAccounts(),
-    sweepStaging: () => services.pool.sweepStaleStaging(),
-    sweepLogs: () => services.pool.sweepOldLogs(getConfig().logRetentionDays),
-    sweepStagingAsync: (run) => services.pool.sweepStaleStagingAsync(run),
-    sweepLogsAsync: (run) => services.pool.sweepOldLogsAsync(getConfig().logRetentionDays, run),
-    sweepContextTransfersAsync: () => sweepContextTransfers(),
-    sweepCrashesAsync: async (run, now) => {
-      const maxAgeMs = Math.max(1, getConfig().logRetentionDays) * 86_400_000
-      let removed = await sweepOldCrashesAsync(homedir(), run, now, maxAgeMs)
-      for (const acc of services.pool.getAccounts()) {
-        if (run.stopped) break
-        if (acc.dir && acc.systemHome !== true) {
-          removed += await sweepOldCrashesAsync(acc.dir, run, now, maxAgeMs)
-        }
-      }
-      return removed
-    },
-    sweepDiagnosticsAsync: (run, now) =>
-      sweepDiagnosticsAsync(join(stateDir(), 'diagnostics'), run, now, Math.max(1, getConfig().logRetentionDays) * 86_400_000),
-    ...(getConfig().syncAccountCustomizations ? { syncEcosystem: () => services.ecosystem?.syncAllAsync() } : {}),
-    log,
-    reapOrphans: getConfig().reapOrphanMcp,
-  })
+  const stopBootMaintenance = scheduleBootMaintenance(bootMaintenanceOptions(services, getConfig, log))
   ctx.effect(() => () => stopBootMaintenance())
 
   mountBootProbes(ctx, services)
