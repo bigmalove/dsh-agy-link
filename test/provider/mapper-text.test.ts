@@ -15,9 +15,30 @@ test('splitPendingMarkdownLink holds an unterminated link tail', () => {
   assert.deepEqual(splitPendingMarkdownLink('plain text'), { ready: 'plain text', pending: '' })
   // Labels belong to the held fragment.
   assert.deepEqual(splitPendingMarkdownLink('x [the label](/Users/a'), { ready: 'x ', pending: '[the label](/Users/a' })
+  // Trailing `]` and unclosed `[label` on current line are also held across chunk boundaries.
+  assert.deepEqual(splitPendingMarkdownLink('see [stage_02'), { ready: 'see ', pending: '[stage_02' })
+  assert.deepEqual(splitPendingMarkdownLink('see [stage_02]'), { ready: 'see ', pending: '[stage_02]' })
+  // Ordinary `[1] text` on a line does not stall once closed with following prose.
+  assert.deepEqual(splitPendingMarkdownLink('[1] Pick this option'), { ready: '[1] Pick this option', pending: '' })
+  // Image prefixes stay attached when held.
+  assert.deepEqual(splitPendingMarkdownLink('look ![alt'), { ready: 'look ', pending: '![alt' })
   // Never buffer unboundedly: a lone '[' far from the tail is emitted.
   const huge = '[' + 'a'.repeat(5000)
   assert.equal(splitPendingMarkdownLink(huge).pending, '')
+})
+
+test('EventMapper rewrites file:// links split inside [label or between ] and (file://...)', () => {
+  const mapper = new EventMapper({ runId: 'r-link-split', cutOnTool: true })
+  const c1 = [...mapper.map({ kind: 'step', stepKey: 's1', stepKind: 'text', fragment: true, text: '[stage_01.png](file:///D:/a.png) & [stage_02' }, 0)]
+  const c2 = [...mapper.map({ kind: 'step', stepKey: 's1', stepKind: 'text', fragment: true, text: '_overpass.png](file:///D:/b.png) — ok ' }, 1)]
+  const c3 = [...mapper.map({ kind: 'step', stepKey: 's1', stepKind: 'text', fragment: true, text: '[split_bracket]' }, 2)]
+  const c4 = [...mapper.map({ kind: 'step', stepKey: 's1', stepKind: 'text', fragment: true, text: '(file:///D:/c.png) done' }, 3)]
+  const c5 = [...mapper.map({ kind: 'result', conversationId: 'c1', ok: true, response: '', usage: {}, raw: {} }, 4)]
+  const out = [...c1, ...c2, ...c3, ...c4, ...c5]
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => (c as { text: string }).text)
+    .join('')
+  assert.equal(out, '[stage_01.png](D:/a.png) & [stage_02_overpass.png](D:/b.png) — ok [split_bracket](D:/c.png) done')
 })
 
 
