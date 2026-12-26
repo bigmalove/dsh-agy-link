@@ -85,7 +85,12 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
    */
   agySessionLineage?: string
   /** Only Tavern foreground text turns opt into same-SID ACP rewind. */
-  agyStoryTurn?: { id: string; rewind?: { lineage: string; tip: string } }
+  agyStoryTurn?: {
+    id: string
+    rewind?: { lineage: string; tip: string }
+    /** In-process only. The serialized request always carries the full fallback tail. */
+    tailAfter?: (retainedId: string, fullText: string) => { text: string; commit: () => void } | undefined
+  }
   /** Turn off the heuristic compaction detector for this call (its own compaction contract). */
   agyDisableCompactionDetection?: boolean
   /**

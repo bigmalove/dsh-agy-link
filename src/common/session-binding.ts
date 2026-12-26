@@ -3,6 +3,8 @@ import { isGeminiKeyAccountId } from './pool-types.ts'
 // Durable DSH session -> agy conversation binding record (spec ADR-4).
 
 export interface StoryTurn {
+  /** Tavern's opaque watermark reference. Older bindings have no reference. */
+  id?: string
   /** Length and digest of committed DSH history immediately before this prompt. */
   history: number
   prefix: string

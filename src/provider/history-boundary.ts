@@ -13,15 +13,12 @@ export function lastHistoryIndex(messages: readonly Message[]): number {
   return -1
 }
 
-/** Index of the last assistant message plus the user/tool messages after it. */
-export function trailingSpanOf(messages: readonly Message[]): { lastAssistantIdx: number; trailingUser: Message[] } {
-  const lastAssistantIdx = lastHistoryIndex(messages)
+export function trailingUserMessages(messages: readonly Message[], lastAssistantIdx: number): Message[] {
   // Include tool-role messages (dsh-llm 0.1.7+) in the trailing span. A
   // post-tool hop's trailing run is otherwise empty and the call is dispatched
   // with no task at all (issue #34).
-  const trailingUser = messages.slice(lastAssistantIdx + 1).filter((m) => {
+  return messages.slice(lastAssistantIdx + 1).filter((m) => {
     const role = (m as { role?: string }).role
     return role === 'user' || role === 'tool'
   })
-  return { lastAssistantIdx, trailingUser }
 }

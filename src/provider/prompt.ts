@@ -1,7 +1,8 @@
 import { projectStepTools } from '../common/bridge-tools.ts'
 import { buildForcedToolChoiceHint, needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
-import { trailingSpanOf } from './history-boundary.ts'
+import { storyTailForResume } from './story-turn.ts'
+import { lastHistoryIndex, trailingUserMessages } from './history-boundary.ts'
 import { transferReceipt } from './context-transfer-file.ts'
 // Prompt assembly (ADR-7): turn DSH messages into the single agy prompt for
 // this hop (trailing user/tool selection, binding lookup/invalidation, history
@@ -58,6 +59,7 @@ export interface PromptPlanInput {
 }
 
 export interface PromptPlan extends SystemWatermarks {
+  commitStoryTail?: () => void
   prompt: string
   /** 通过 ACP `_meta.antigravity.systemPrompt.append` 注入的会话级系统提示词。 */
   systemPromptAppend?: string
@@ -187,8 +189,7 @@ async function prefixBinding(bound: SessionBinding | undefined, sessionKey: stri
 export async function buildPromptPlan(input: PromptPlanInput, freshConversation = false): Promise<PromptPlan> {
   const { options, cfg, ctx, policy, account, activeModel, deps } = input
   const { isAux, isTranslateSession, translateSession, sessionKey, isImage, workspaceRoot, neutralAuxWorkspace } = ctx
-  const messages = options.messages
-  const { lastAssistantIdx, trailingUser } = trailingSpanOf(messages)
+  const lastAssistantIdx = lastHistoryIndex(options.messages)
   const lineage = typeof options.agySessionLineage === 'string' ? options.agySessionLineage.trim() : ''
   const bindingKey = isTranslateSession && sessionKey !== '' ? `${sessionKey}#tsl`
     : !isTranslateSession && lineage !== '' && sessionKey !== '' ? lineageBindingKey(sessionKey, lineage) : sessionKey
@@ -200,11 +201,14 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     ? { binding: undefined, compactionNotice: undefined, foreignOneShot: false }
     : resolvePromptBinding({
       cfg, ctx, account, activeModel, currentModel, persistBinding,
-      bindingKey, sessionAccountKey, messages, lastAssistantIdx, deps,
+      bindingKey, sessionAccountKey, messages: options.messages, lastAssistantIdx, deps,
       ...(lineage !== '' ? { lineage } : {}),
       ...(options.agyDisableCompactionDetection === true ? { disableCompactionDetection: true } : {}),
     })
   const { binding, compactionNotice } = resolvedBinding
+  const tail = !input.cli && !isAux && !isImage && !isTranslateSession ? storyTailForResume(options, binding, lastAssistantIdx) : undefined
+  const messages = tail?.messages ?? options.messages
+  const trailingUser = trailingUserMessages(messages, lastAssistantIdx)
   // A one-shot that borrowed the sessionId must not write its throwaway
   // conversation back over the session's binding (issue #275).
   if (resolvedBinding.foreignOneShot === true) persistBinding = false
@@ -294,7 +298,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
   return {
     prompt, ...(systemPromptAppend ? { systemPromptAppend } : {}), ...(seedPrompts.length > 0 ? { seedPrompts } : {}),
-    stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
+    stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey, ...(tail ? { commitStoryTail: tail.commit } : {}),
     ...(delta ? plannedWatermarks(delta) : {}),
     currentModel, compactionNotice, newlySentImageIds, stagedImages, messages, lastAssistantIdx,
   }

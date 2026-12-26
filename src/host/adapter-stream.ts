@@ -380,8 +380,9 @@ export function buildAttemptDispatch(opts: {
     messages: options.messages,
     newlySentImageIds: opts.plan.newlySentImageIds,
     systemWatermarks: plannedWatermarks(opts.plan),
-    freshPromptPlan: cfg.forwardSystemPrompt || cfg.stripAgySystemPrompt || opts.hostToolMode || opts.plan.nextSnapshotHashes ? () => opts.planPrompt(true) : undefined,
-    cliPromptPlan: ((opts.lease && cfg.mcpConfigScope === 'acp') || Boolean(opts.plan.systemPromptAppend)) && (options.agyTransport ?? cfg.transport) === 'acp'
+    ...(opts.plan.commitStoryTail && opts.binding === opts.plan.binding ? { commitStoryTail: opts.plan.commitStoryTail } : {}),
+    freshPromptPlan: opts.plan.commitStoryTail || cfg.forwardSystemPrompt || cfg.stripAgySystemPrompt || opts.hostToolMode || opts.plan.nextSnapshotHashes ? () => opts.planPrompt(true) : undefined,
+    cliPromptPlan: (opts.plan.commitStoryTail || (opts.lease && cfg.mcpConfigScope === 'acp') || Boolean(opts.plan.systemPromptAppend)) && (options.agyTransport ?? cfg.transport) === 'acp'
       ? (fresh) => opts.planPrompt(fresh, true) : undefined,
     ...(opts.plan.stagedImages.length > 0 ? { stagedImages: opts.plan.stagedImages } : {}),
     sessionAccountKey: opts.plan.sessionAccountKey,

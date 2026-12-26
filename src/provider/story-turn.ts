@@ -1,3 +1,4 @@
+import type { AgyGenerateOptions } from '../common/protocol.ts'
 import { createHash } from 'node:crypto'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type { ManagedAccount } from '../common/pool-types.ts'
@@ -35,6 +36,28 @@ export function recordStoryTurn(input: {
   const boundary = storyBoundary(accountHome(account), sid, last?.end ?? 0)
   if (!boundary) return
   const prefix = prefixHashes(messages.slice(0, history), new Set([history])).get(history)!
-  const turn: StoryTurn = { history, prefix, ...boundary, ...(systemHash ? { systemHash } : {}) }
+  const turn: StoryTurn = { id, history, prefix, ...boundary, ...(systemHash ? { systemHash } : {}) }
   return { tip: id, turns: [...turns, turn] }
+}
+
+// A fresh ACP rebuild or CLI fallback must still have the original full tail.
+// Only replace the final text block on the exact binding migrated by this request.
+export function storyTailForResume(options: AgyGenerateOptions, binding: SessionBinding | undefined, last: number) {
+  const turn = options.agyStoryTurn
+  const retained = binding?.story?.turns.at(-1)?.id
+  const messages = options.messages
+  const user = messages.at(-1)
+  if (!binding?.replayStoryTail || !retained || !TURN_ID.test(retained) || !turn?.rewind ||
+      turn.rewind.tip !== binding.story?.tip || typeof turn.tailAfter !== 'function' ||
+      last !== messages.length - 2 || user?.role !== 'user' || !Array.isArray(user.content) ||
+      user.content.length !== 1 || user.content[0]?.type !== 'text') return
+  try {
+    const tail = turn.tailAfter(retained, user.content[0].text)
+    if (!tail || typeof tail.text !== 'string' || !tail.text.trim() || typeof tail.commit !== 'function') return
+    const revised = messages.slice()
+    revised[revised.length - 1] = { ...user, content: [{ type: 'text', text: tail.text }] }
+    return { messages: revised, commit: tail.commit }
+  } catch {
+    return undefined
+  }
 }

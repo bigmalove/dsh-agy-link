@@ -13,6 +13,8 @@ import { restoreAcpSession } from '../../src/features/acp/session-ops.ts'
 import { AcpSessionPool } from '../../src/features/acp/pool.ts'
 import type { AcpProcess } from '../../src/features/acp/client.ts'
 import { SessionStore, type SessionBinding } from '../../src/host/sessions.ts'
+import { RunRecording } from '../../src/host/recording.ts'
+import { finalizeAttempt } from '../../src/provider/finalize.ts'
 import { resolveCallContext } from '../../src/provider/call-context.ts'
 import { buildPromptPlan } from '../../src/provider/prompt.ts'
 import { purposePolicy } from '../../src/provider/purpose-policy.ts'
@@ -76,13 +78,13 @@ function fixture(t: TestContext) {
     },
   }
   const prepare = () => prepareStoryTurn({ options, sessionKey: 'game', model, account: undefined, deps, busy: () => false })
-  const plan = async () => {
+  const plan = async (fresh = false, cli = false) => {
     const cfg = { ...defaultConfig(), workspaceRoot: home, forwardSystemPrompt: true }
     const ctx = resolveCallContext({ options, cfg, bin: 'agy', warnOnce: () => {} })
     return buildPromptPlan({
-      options, cfg, ctx, policy: purposePolicy(ctx), model, activeModel: model, account: undefined,
+      cli, options, cfg, ctx, policy: purposePolicy(ctx), model, activeModel: model, account: undefined,
       deps: { store, getActiveRun: () => undefined, recentlyCompactedSessions: new Map(), deliverContext: async d => d },
-    })
+    }, fresh)
   }
   const counts = () => ['steps', 'gen_metadata', 'executor_metadata', 'trajectory_metadata_blob']
     .map(name => db.prepare('SELECT count(*) AS n FROM ' + name).get()!.n)
@@ -104,12 +106,14 @@ test('regeneration reuses the SID and sends only the new tail, including after a
 })
 
 test('edited native assistant text is replayed from the first changed turn only', async t => {
-  const { options, history, prepare, plan, counts } = fixture(t)
+  const { options, history, prepare, plan, counts, turns } = fixture(t)
+  options.agyStoryTurn!.tailAfter = id => id === turns[0]!.id ? { text: 'edited tail', commit() {} } : undefined
   options.messages = [...history.slice(0, 4), msg('assistant', 'edited'), msg('user', 'continue')]
   await prepare()
   const result = await plan()
   assert.deepEqual(counts(), [2, 1, 1, 1])
-  assert.match(result.prompt, /edited/)
+  assert.match(result.prompt, /edited tail/)
+  assert.match(result.prompt.replace('edited tail', ''), /edited/)
   assert.match(result.prompt, /user-1/)
   assert.doesNotMatch(result.prompt, /opening|answer-0|answer-1/)
 })
@@ -224,4 +228,49 @@ test('session/resume reapplies the native system append and keeps it out of the 
     sessionModelsFor: () => undefined,
   }, sid, '/tmp', [], undefined, [], result.systemPromptAppend)
   assert.equal(calls, 1)
+})
+
+test('only the retained native turn selects a compact tail, with full fresh and CLI fallbacks', async t => {
+  const { options, prepare, plan, turns, store, sid, db } = fixture(t)
+  const lookups: string[] = []
+  let commits = 0
+  options.agyStoryTurn!.tailAfter = (id, full) => {
+    lookups.push(id + '/' + full)
+    return { text: 'short reminder', commit: () => { commits++ } }
+  }
+  await prepare()
+  const result = await plan()
+  assert.equal(result.prompt, 'short reminder')
+  assert.match((await plan(true)).prompt, /replacement/)
+  assert.equal((await plan(false, true)).prompt, 'replacement')
+  assert.deepEqual(lookups, [turns[1]!.id + '/replacement'])
+  assert.equal(commits, 0)
+  const rec = new RunRecording('story')
+  rec.append({ kind: 'result', ok: true, conversationId: sid, response: 'done', usage: {}, raw: {} })
+  const settle = (confirmed: boolean) => finalizeAttempt({
+    rec, store, failure: null, family: 'google', persistBinding: true, sessionKey: 'game',
+    sessionAccountKey: result.sessionAccountKey, conversationId: sid, binding: result.binding!,
+    storyTurnId: options.agyStoryTurn!.id, commitStoryTail: result.commitStoryTail!,
+    outcome: { code: 0, signal: null, timedOut: false, aborted: false, capped: false, durationMs: 1, stdout: '', stderrTail: '', idleGraceTerminated: !confirmed },
+    messages: options.messages, model, activeModel: model, superseded: false,
+    newlySentImageIds: [], rawErrText: '', runLogText: '', silentTimeout: false,
+    clearNetworkStreak() {}, dropFailoverBudget() {}, clearRateLimitFailover() {}, sharesSingleEgress: () => false,
+  })
+  db.exec("INSERT INTO steps(idx,step_type,step_payload) VALUES (5,14,x'02'),(6,15,x'03')")
+  await settle(false)
+  assert.equal(commits, 0)
+  await settle(true)
+  assert.equal(commits, 1)
+  assert.equal(store.get(result.sessionAccountKey)?.story?.turns.at(-1)?.id, options.agyStoryTurn!.id)
+})
+
+test('missing or unusable Tavern watermarks keep the complete prompt', async t => {
+  const { options, prepare, plan } = fixture(t)
+  await prepare()
+  for (const callback of [() => undefined, () => { throw new Error('unavailable') }, () => ({ text: '', commit() {} })]) {
+    options.agyStoryTurn!.tailAfter = callback
+    const result = await plan()
+    assert.equal(result.prompt, 'replacement')
+    assert.equal(result.commitStoryTail, undefined)
+  }
 })

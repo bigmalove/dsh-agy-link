@@ -57,6 +57,7 @@ export interface AttemptPromptInput {
 /** Session binding & context-transfer inputs for one attempt. */
 export interface AttemptContextInput {
   storyTurnId?: string
+  commitStoryTail?: () => void
   systemWatermarks?: SystemWatermarks
   cliPromptPlan?: (fresh: boolean) => Promise<PromptPlan>
   freshPromptPlan?: () => Promise<PromptPlan>

@@ -270,6 +270,7 @@ export async function settleAcpOutcome(opts: {
     systemWatermarks: input.systemWatermarks,
     acpResultUsage: true,
     ...(input.storyTurnId && !input.seedPrompts?.length ? { storyTurnId: input.storyTurnId } : {}),
+    ...(input.commitStoryTail ? { commitStoryTail: input.commitStoryTail } : {}),
     newlySentImageIds: input.newlySentImageIds,
     prompt: input.prompt,
     rawErrText,

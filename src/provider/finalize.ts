@@ -71,6 +71,7 @@ export interface FinalizeInput {
   /** ACP reports per-prompt usage on its result, while CLI result usage is cumulative. */
   acpResultUsage?: boolean
   storyTurnId?: string
+  commitStoryTail?: () => void
   rec: RunRecording
   outcome: RunOutcome
   /** null = success; the classified failure otherwise. */
@@ -244,6 +245,9 @@ function writeSuccessBinding(input: FinalizeInput): void {
     ...(typeof contextOverheadTokens === 'number' ? { lastContextOverheadTokens: contextOverheadTokens } : {}),
     ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
   })
+  if (story && previous?.replayStoryTail && input.commitStoryTail) {
+    try { input.commitStoryTail() } catch { input.log?.('[story] failed to commit Tavern tail watermarks') }
+  }
 }
 
 // ---- failure path ---------------------------------------------------------
