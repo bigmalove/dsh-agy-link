@@ -15,11 +15,14 @@ import type { SessionBinding } from '../host/sessions.ts'
 import { collectMediaRefs, collectUnsentMediaRefs, isToolResultMessage } from './prompt-text.ts'
 
 /** Helper text for routing staged context/images vs host-managed file attachments. */
-export function stagedAttachmentRoutingHint(fileAttachmentTool?: string): string {
+export function stagedAttachmentRoutingHint(fileAttachmentTool?: string, hostOnly = false): string {
   const fileTool = typeof fileAttachmentTool === 'string' ? fileAttachmentTool.trim() : ''
+  const lead = hostOnly
+    ? ' For context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file only on the exact indicated paths, never DSH MCP.'
+    : ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP.'
   return fileTool !== ''
     ? ` Only for exact context-transfer archive files or images staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. For user-attached non-image files, always use DSH MCP tool \`${fileTool}\` (prefer action="search" with query, then action="read" with offset/limit) — do NOT use AGY built-in read_file on them. Do not browse adjacent files.`
-    : ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
+    : `${lead} Do not browse adjacent files.`
 }
 
 export interface StageHistoricalMediaInput {
