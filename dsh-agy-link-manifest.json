@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "name": "dsh-agy-link",
+  "repo": "bigmalove/dsh-agy-link",
+  "branch": "main",
+  "version": "0.6.180",
+  "revision": "4e4f5198cea177bea8958a2438b756e8ee1177ff",
+  "releaseSequence": 14,
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "archive": {
+    "commit": "3aeeda44113f9960e0aec497186774060e22dd6e",
+    "path": "dsh-agy-link.tgz",
+    "sha256": "f5e40392a056cab024bbdafee4a54213800eb4ac8fbdc4890901b9cf65839fd8",
+    "size": 1855953
+  }
+}
