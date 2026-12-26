@@ -11,7 +11,7 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
 import type { PluginConfig } from '../common/types.ts'
-import { accountIdSuffixOf, purgeSessionBindingKeys, type SessionBinding } from '../common/session-binding.ts'
+import { accountIdSuffixOf, baseSessionKey, purgeSessionBindingKeys, type SessionBinding } from '../common/session-binding.ts'
 import type { SessionStore } from '../host/sessions.ts'
 import type { ImageRefLike } from '../common/media-types.ts'
 import { resolveModelSlug } from '../domain/models/parse.ts'
@@ -366,7 +366,10 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
       // Only a real account suffix counts: `session#lin:v2` or any other
       // colon-bearing sub-key must never be adopted as this session's binding.
       for (const [k, b] of Object.entries(deps.store.all())) {
-        if (accountIdSuffixOf(k, bindingKey) !== null) {
+        // Match only the exact base session (e.g. `sess`, `sess:primary`,
+        // `sess:acc_1`, or pool/gemini-key suffixes), never a longer session id
+        // that merely shares the prefix (`sess:branch:acc_1`).
+        if (accountIdSuffixOf(k, bindingKey) !== null || baseSessionKey(k) === bindingKey) {
           binding = b
           break
         }
