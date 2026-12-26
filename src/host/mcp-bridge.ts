@@ -119,6 +119,8 @@ interface McpBridgeOptions {
   onInteractiveWait?: (sessionId: string, active: boolean) => void
   /** Intercept host-handoff tools (e.g. `submit_story`) and emit them natively into DSH's agent loop. */
   onHostHandoff?: (req: HostHandoffRequest) => boolean
+  /** Preserve host-only `ToolExecutionResult.meta` (e.g. plugin card payloads) for agy_tool replay. */
+  onToolResultMeta?: (event: { sessionId: string; dshName: string; meta: unknown }) => void
   log?: (msg: string) => void
   /** Max buffered request-body bytes (tests use a small value). */
   maxBodyBytes?: number
@@ -382,6 +384,7 @@ export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
             ...(grant && { grant, waitForStep }),
             ...(opts.ptcConflictRetryDelaysMs ? { ptcConflictRetryDelaysMs: opts.ptcConflictRetryDelaysMs } : {}),
             audit, ...(opts.readImage ? { readImage: opts.readImage } : {}),
+            ...(opts.onToolResultMeta ? { onToolResultMeta: opts.onToolResultMeta, sessionHeader: String(req.headers['x-dsh-session'] ?? '') } : {}),
           })
           sendJson(res, out.status, out.body)
         } catch (e) {
