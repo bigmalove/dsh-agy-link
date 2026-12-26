@@ -322,7 +322,7 @@ function buildCompactionNotice(
  * Deleting in process (before the new lineage claims a conversation) is what
  * keeps a late write-back or a fallback lookup from resurrecting the old branch.
  */
-function clearStaleLineageBindings(store: SessionStore, sessionKey: string, bindingKey: string): void {
+export function clearStaleLineageBindings(store: SessionStore, sessionKey: string, bindingKey: string): void {
   if (sessionKey === '' || bindingKey === '') return
   const ownPrefix = `${bindingKey}:`
   for (const key of Object.keys(store.all())) {

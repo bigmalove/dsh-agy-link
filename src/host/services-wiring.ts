@@ -303,6 +303,7 @@ export function createAgyAdapterForHost(opts: {
     onRun: opts.onRun,
     onParser: opts.onParser,
     readImage: (ref) => readSessionImage(ctx, dshHome(), ref),
+    rewindStory: (sid, signal, truncate) => acpPool.rewindStory(sid, signal, truncate),
     runAcp: (attemptDeps, attemptInput, slot) => runAcpAttemptForHost(
       ctx, { getConfig, catalog, acpPool, bridgeState, bridgeSteps, acpMcpCaches }, attemptDeps, attemptInput, slot,
     ),

@@ -464,7 +464,7 @@ export class AcpProcess extends EventEmitter {
           this.opts.log?.(`[acp] MCP config changed for session ${opts.resumeId} (fingerprint ${prev?.slice(0, 12) ?? 'unknown'} -> ${mcpFingerprint.slice(0, 12)}) — closing cached session and reopening with the new tool catalog`)
           if (!await this.closeSessionConfirmed(opts.resumeId, 10_000, opts.signal)) throw new AcpSessionHandoffError(`ACP session ${opts.resumeId} MCP config changed but the stale-catalog session could not be confirmed closed on pid=${this.pid ?? '?'} — refusing to reuse it`)
         }
-        const restored = await restoreAcpSession(this.sessionOpsHost(), opts.resumeId, opts.cwd, opts.addDirs, opts.signal, opts.mcpServers)
+        const restored = await restoreAcpSession(this.sessionOpsHost(), opts.resumeId, opts.cwd, opts.addDirs, opts.signal, opts.mcpServers, this.supportsSysPromptAppend ? opts.systemPromptAppend : undefined)
         if (restored !== null) { sid = restored.sessionId; status = restored.status }
         else resumeFailed = true
       }

@@ -269,6 +269,7 @@ export async function settleAcpOutcome(opts: {
     superseded: deps.isSuperseded(input.sessionKey, rec),
     systemWatermarks: input.systemWatermarks,
     acpResultUsage: true,
+    ...(input.storyTurnId && !input.seedPrompts?.length ? { storyTurnId: input.storyTurnId } : {}),
     newlySentImageIds: input.newlySentImageIds,
     prompt: input.prompt,
     rawErrText,

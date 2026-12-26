@@ -2,7 +2,19 @@ import { isGeminiKeyAccountId } from './pool-types.ts'
 
 // Durable DSH session -> agy conversation binding record (spec ADR-4).
 
+export interface StoryTurn {
+  /** Length and digest of committed DSH history immediately before this prompt. */
+  history: number
+  prefix: string
+  /** Exclusive DB step boundary and digest of all steps in this turn. */
+  end: number
+  digest: string
+  systemHash?: string
+}
+
 export interface SessionBinding {
+  replayStoryTail?: boolean
+  story?: { tip: string; turns: StoryTurn[] }
   conversationId: string
   /** DSH message count at bind/update time (digest watermark). */
   lastMessageCount: number

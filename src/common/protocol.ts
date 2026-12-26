@@ -84,6 +84,8 @@ export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
    * and `activeRuns` all keep resolving the live session.
    */
   agySessionLineage?: string
+  /** Only Tavern foreground text turns opt into same-SID ACP rewind. */
+  agyStoryTurn?: { id: string; rewind?: { lineage: string; tip: string } }
   /** Turn off the heuristic compaction detector for this call (its own compaction contract). */
   agyDisableCompactionDetection?: boolean
   /**

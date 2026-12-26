@@ -9,6 +9,12 @@ const caches = new Map<string, AgyDbCache>()
 /** In-flight loader: parallel readFullToolArgs/readStepThoughts share one query per conv+cursor. */
 const inFlightLoads = new Map<string, Promise<void>>()
 
+/** Rewound step indexes may be reused for completely different content. */
+export function invalidateConversationCache(sid: string): void {
+  for (const key of caches.keys()) if (key.startsWith(sid + '|')) caches.delete(key)
+  for (const key of inFlightLoads.keys()) if (key.startsWith(sid + '|')) inFlightLoads.delete(key)
+}
+
 function cacheKeyFor(conversationId: string, accountHome?: string): string {
   return conversationId + '|' + (accountHome ?? '')
 }
@@ -50,8 +56,9 @@ async function loadCached(conversationId: string, stepIndex: number, accountHome
     return caches.get(key)
   }
 
-  const job = (async () => {
+  const job = Promise.resolve().then(async () => {
     const data = await loadAgyDbData(conversationId, accountHome, sinceIdx)
+    if (inFlightLoads.get(flightKey) !== job) return
     const target: AgyDbCache = existing && sinceIdx > 0
       ? existing
       : {
@@ -78,7 +85,7 @@ async function loadCached(conversationId: string, stepIndex: number, accountHome
       if (oldest.done) break
       caches.delete(oldest.value)
     }
-  })().finally(() => {
+  }).finally(() => {
     if (inFlightLoads.get(flightKey) === job) inFlightLoads.delete(flightKey)
   })
   inFlightLoads.set(flightKey, job)

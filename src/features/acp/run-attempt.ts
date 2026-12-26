@@ -456,7 +456,7 @@ export async function runAcpAttempt(
         ...(account?.email ? { expectedEmail: account.email } : {}),
         ...(account?.dir && !account.systemHome && !isGeminiKeyAccountId(account.id) ? { expectedIsolated: true } : {}),
         ...(settingsTag === undefined ? {} : { settingsTag }),
-        usesSharedSlot, multiplex,
+        usesSharedSlot, multiplex, ...(input.storyTurnId ? { storyKey: input.sessionAccountKey } : {}),
       })
       grant = bindAttemptRoute(proc, multiplex, mcpServers, input.bridgeRoute, deps.bindBridgeRoute, input.signal)
       const onOpening = (id: string, rebuilding: boolean) => { sid = id; if (!rebuilding) grant?.opened(id) }

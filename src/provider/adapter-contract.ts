@@ -128,6 +128,7 @@ export interface AgyAdapterDeps {
    */
   onEffortUnsupported?: (model: string) => void
   /** Optional persistent ACP attempt runner wired from host services. */
+  rewindStory?: (sid: string, signal: AbortSignal | undefined, truncate: () => boolean) => Promise<boolean>
   runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
   /** Cached `agy --version` string (used to gate SSH_CONNECTION credential-slot bypass on agy >= 1.5). */
   agyVersion?: () => string | null

@@ -427,9 +427,10 @@ test('cold, warm and switched accounts receive the latest profile and every pend
         account: { id: account } as never, model: 'gemini-4-neon-high', activeModel: 'gemini-4-neon-high',
         deps: { store, getActiveRun: () => undefined, recentlyCompactedSessions: new Map(), deliverContext: async d => d },
       })
-      assert.ok(!plan.prompt.includes('Obsolete plugin snapshot'))
+      const delivered = [plan.systemPromptAppend, plan.prompt].join('\n')
+      assert.ok(!delivered.includes('Obsolete plugin snapshot'))
       for (const text of ['Profile revision two', 'Lead, Reviewer', 'Memory revision two', 'Current plugin snapshot', 'Report from Ada', 'Report from Jin']) {
-        assert.equal(plan.prompt.split(text).length - 1, 1, text)
+        assert.equal(delivered.split(text).length - 1, 1, text)
       }
     }
   })
@@ -515,7 +516,8 @@ for (const mode of ['native', 'ptc']) {
   test(mode + ' routes workspace reads through DSH and every staged reference through the adapter reader', async () => {
     await withTempDshHome(async home => {
       const cfg: PluginConfig = { ...defaultConfig(), mcpBridge: true, mcpBridgeScope: 'all', forwardSystemPrompt: true,
-        promptMaxBytes: 20_000, contextTransferFileAboveBytes: 8_000 }
+        // This case exercises staged files, not ACP's native system slot.
+        stripAgySystemPrompt: false, promptMaxBytes: 20_000, contextTransferFileAboveBytes: 8_000 }
       const ctx = makeCallCtx(mode, join(home, 'workspace'), cfg)
       const tools = (name: string) => ({ name, description: '', parameters: {} })
       const plan = (messages: Message[], system = '') => buildPromptPlan({

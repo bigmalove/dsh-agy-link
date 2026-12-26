@@ -3,7 +3,7 @@
 import { parseChecklistMarkdown, parseChecklistSteps } from '../../../common/checklist.ts'
 import type { CachedStep } from './schema.ts'
 
-function readVarint(b: Buffer, offset: number): { val: number; next: number } | null {
+export function readVarint(b: Buffer, offset: number): { val: number; next: number } | null {
   if (!Number.isInteger(offset) || offset < 0 || offset >= b.length) return null
   let val = 0
   let shift = 0

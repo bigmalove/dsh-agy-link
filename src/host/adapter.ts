@@ -17,6 +17,7 @@ import { deliverContext } from '../provider/context-delivery.ts'
 export { calcPromptTokens, mergeSentImageIds } from '../provider/finalize.ts'
 import { selectSessionAccountWithWait } from '../provider/session-selection.ts'
 import { StatusNoticeBlock } from '../provider/notices.ts'
+import { prepareStoryTurn } from '../provider/story-rewind.ts'
 import { buildPromptPlan } from '../provider/prompt.ts'
 import { isRealHumanTurnStart, promptIdentity } from '../provider/prompt-identity.ts'
 import { logOnce } from '../provider/log-once.ts'
@@ -304,6 +305,13 @@ export class AgyAdapter extends LlmAdapter {
       try { options.agyOnAccount({ id: account.id, home: account.dir || process.env.HOME || homedir() }) } catch { /* contained */ }
     }
 
+    const storyTurnId = options.agyStoryTurn && !isAux && !ctx.isTranslateSession && !ctx.isImage &&
+      !cfg.agySettings && policy.persistBinding(false) && (options.agyTransport ?? cfg.transport) === 'acp'
+      ? await prepareStoryTurn({
+          options, sessionKey, model: activeModel || cfg.defaultModel, account, deps: this.deps,
+          busy: () => this.activeRuns.get(sessionKey)?.isSettled === false || Boolean(this.activeSessionPrompts.get(sessionKey)?.inFlight),
+        })
+      : undefined
     const planPrompt = (fresh = false, cli = false) => buildPromptPlan({
       bridgeServer: cli ? undefined : lease?.serverName, routingTools: lease?.bridgeTools, cli, options, cfg, ctx, policy, account, model, activeModel,
       deps: {
@@ -341,6 +349,7 @@ export class AgyAdapter extends LlmAdapter {
       family, ...(selection.routeTier === undefined ? {} : { routeTier: selection.routeTier }),
       prompt, binding, plan, planPrompt, lease, hostToolMode,
     })
+    if (storyTurnId) attemptInput.storyTurnId = storyTurnId
     const pendingToken = !isAux && sessionKey !== '' && account !== undefined
       ? this.activeRuns.setPending(sessionKey, account.id, family, selection.routeTier) : undefined
     try {

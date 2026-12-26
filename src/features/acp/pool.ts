@@ -29,6 +29,7 @@ const DEFAULT_DRAIN_MS = 10 * 60_000
 const GRACEFUL_EXIT_MS = 400
 
 export class AcpSessionPool {
+  private readonly isolatedWorkers = new WeakSet<AcpProcess>()
   private readonly procs = new Map<string, AcpProcess>()
   /** Retained sessions keyed by agy session id, remembering the DSH session. */
   private readonly retainedSessions = new Map<string, RetainedSession>()
@@ -194,6 +195,7 @@ export class AcpSessionPool {
       }
       this.stopSweepTimerIfEmpty()
     })
+    if (req.storyKey) this.isolatedWorkers.add(proc)
     this.procs.set(key, proc)
     this.ensureSweepTimer()
     return proc
@@ -456,6 +458,22 @@ export class AcpSessionPool {
       if (!confirmed) this.opts.log?.('[acp] unconfirmed session close; retaining quarantined owner')
     } else if (proc.closeSession) await proc.closeSession(sid)
     else if (proc.sessionCount <= 1) this.requestExit(proc, 'opening')
+  }
+
+  // agy caches trajectories past session/close. Wait for OS exit of the
+  // dedicated story child. Never stop a multiplexed process or a sibling.
+  rewindStory(sid: string, signal: AbortSignal | undefined, truncate: () => boolean): Promise<boolean> {
+    return this.withSessionClaim(sid, signal, async () => {
+      const owners = [...this.procs.values(), ...[...this.draining.values()].map(d => d.proc), ...this.terminating]
+        .filter(proc => proc.hasOpenSession(sid))
+      const proc = owners[0]
+      if (owners.length !== 1 || !proc || !this.isolatedWorkers.has(proc) || this.terminating.has(proc) ||
+          proc.sessionCount !== 1 || this.occupied(proc, Date.now()) || proc.hasPendingPromptFor(sid) || signal?.aborted) return false
+      if (!await proc.closeSessionConfirmed(sid, 3000, signal) || signal?.aborted ||
+          proc.hasOpenSession(sid) || proc.sessionCount > 0 || this.isSessionProtected(sid)) return false
+      if (!this.requestExit(proc, 'handoff') || !await proc.waitForExit(3000, signal)) return false
+      return !signal?.aborted && !this.disposed && !this.isSessionProtected(sid) && truncate()
+    })
   }
 
   /** Pool-local per-session claim serializing release -> openSession({ resumeId }). */

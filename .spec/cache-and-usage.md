@@ -48,6 +48,14 @@ DSH 的 `normalizeUsage()`（宿主 `dsh-token-meter`）要求：`totalTokens` �
 - **SQLite WAL 落盘竞态（issue #408）**：`step` 事件可能先于 agy 的 SQLite WAL 刷盘到达，首次读取 miss 会写入 500ms 负缓存；同一步的 `DONE` / 最终 `result` 事件随后落进同一负缓存，工具完整参数与思考文本被永久丢弃。`readFullToolArgs()` / `readStepThoughts()` 增加 `forceRefresh` 参数：只绕过 500ms 负缓存，已缓存的正命中仍直接返回。`src/provider/step-field-retry.ts` 的 `StepFieldRetry` 按 `(conversationId, stepIndex, field)` 合并并发读取，先短暂等待（40ms 起，退避上限 120ms）再带 `forceRefresh` 重试；attempt 预算按 phase 分档（ACTIVE / DONE / final = 1-2 / 3-4 / 8），DONE 与 final 才重试，ACTIVE 思考步不额外等待。锚点：`test/runtime/agy-db-force-refresh.test.ts`、`test/provider/step-field-retry.test.ts`。
 - **会话粘性**：`selectSessionAccount` 严格跟随同模型族当前的单一活跃账号（`activeAccountIds[family]`）：多轮会话在族指针未移动时自动复用原账号及其原生对话；一旦该族因 429、低配额让路或手动切号轮换，全族会话统一收敛到新活跃账号并通过上下文摘要交接（`account-switch`），绝不因旧会话绑定而复活旧号拆散并发账号。
 
+### Tavern 仅回退对话（agy 1.6.1，ACP）
+
+Tavern 前台纯文本剧情请求通过 `agyStoryTurn` 携带轮次 ID。重生成、编辑和回退时，Tavern 仍生成新 lineage 并备齐完整历史和尾部注入，兼容旧桥接端。新桥接端用上一轮 ID 和旧 lineage 查找同账号、同模型的绑定，按每轮开始前的历史摘要选择最长匹配前缀。成功时原生 conversation ID 不变，只补发改动后的历史和当前尾部。
+
+每轮成功后记录连续的 SQLite 步骤边界及内容摘要，最多 512 轮。回退时须持有该会话的独占锁，确认专用 ACP 子进程空闲、关闭会话且进程退出。仅关闭会话可能仍会读到进程内的旧历史。校验轨迹、步骤和生成元数据后，在同一事务内截断 `steps`、`gen_metadata` 和 `executor_metadata`，清除步骤读取缓存。保留工作区文件、轨迹主元数据和追加式用量日志。恢复时重传原生系统提示。
+
+缺少已跟踪的连续轮次、进程已被回收、遇到工具或压缩、版本或校验不匹配时，沿用新会话重建路径。日志中的 `[story] rewound` 只表示本地回退成功。缓存收益以该次 `[cache]` 的 `cr` 和 `hit` 为准，实测同一 ID 也可能零命中。回归测试见 `test/integration/story-rewind.test.ts`。
+
 ## 5. 已知取舍（明确不做）
 
 - **不做 token 级 keepalive**：agy 没有「只续缓存」的接口，任何保活都是一次真实推理，会把整段上下文重新过一遍模型、并污染会话历史。按实测 3–5 分钟冷率 45% 估算，30 分钟内保活 10 次约 2M cacheRead token，而后来的那一次冷 prefill 也只省 20 万；价格上不划算，行为上还有副作用。若要优化，应当减少冷 prefill 的**次数与体积**（中性辅助前缀、少换号、别过早压缩），而不是加热。

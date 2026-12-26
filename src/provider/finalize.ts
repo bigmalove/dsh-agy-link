@@ -18,6 +18,9 @@
 // state it touches is passed in as a callback or a value, so the adapter keeps
 // being the single owner of activeRuns / failoverBudget / rateLimitFailover /
 // networkStreak.
+import { resolveInputTokens, resolveFirstInputTokens } from './recorded-usage.ts'
+export { calcPromptTokens } from './recorded-usage.ts'
+import { recordStoryTurn } from './story-turn.ts'
 import { bindingWatermarks } from './prompt-binding.ts'
 import { estimatePromptTokens } from '../common/token-estimate.ts'
 import { confirmedPrefix, type SystemWatermarks } from './system-budget.ts'
@@ -35,7 +38,6 @@ import {
   isModelScopedQuotaFailure,
   parseResetDurationMs,
   shouldMarkAuthRequired,
-  type RawUsage,
 } from '../common/types.ts'
 import { effectiveFamilyQuota, isGeminiKeyAccountId, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
@@ -68,6 +70,7 @@ export interface FinalizeInput {
   systemWatermarks?: SystemWatermarks
   /** ACP reports per-prompt usage on its result, while CLI result usage is cumulative. */
   acpResultUsage?: boolean
+  storyTurnId?: string
   rec: RunRecording
   outcome: RunOutcome
   /** null = success; the classified failure otherwise. */
@@ -220,14 +223,20 @@ function writeSuccessBinding(input: FinalizeInput): void {
   const contextOverheadTokens = previous === undefined && firstMeasuredInputTokens !== undefined && typeof input.prompt === 'string'
     ? Math.max(0, firstMeasuredInputTokens - estimatePromptTokens(input.prompt))
     : previous?.lastContextOverheadTokens ?? input.binding?.lastContextOverheadTokens
+  const systemHash = compacted ? undefined : acknowledged?.nextSystemHash ?? previous?.sentSystemHash
+  const story = confirmed && !compacted && input.storyTurnId ? recordStoryTurn({
+    id: input.storyTurnId, sid: finalId, previous, messages: input.messages, systemHash,
+    ...(input.account ? { account: input.account } : {}),
+  }) : undefined
   input.store.set(input.sessionAccountKey, {
     conversationId: finalId,
+    ...(story ? { story } : {}),
     lastMessageCount: Math.max(watermarkBaseline, input.messages.length),
     ...bindingWatermarks(input.messages, input.binding),
     updatedAt: Date.now(),
     model: input.activeModel,
     sentImageIds: mergeSentImageIds(input.binding?.sentImageIds, input.newlySentImageIds),
-    sentSystemHash: compacted ? undefined : acknowledged?.nextSystemHash ?? previous?.sentSystemHash,
+    sentSystemHash: systemHash,
     sentSnapshotHashes: acknowledged?.nextSnapshotHashes ?? previous?.sentSnapshotHashes,
     prefixDirectoryHash: acknowledged?.nextSystemHash ? acknowledged.nextPrefixDirectoryHash : previous?.prefixDirectoryHash,
     prefixFilesExpireAt: acknowledged?.nextSystemHash ? acknowledged.nextPrefixFilesExpireAt : previous?.prefixFilesExpireAt,
@@ -433,24 +442,8 @@ function rotateOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
   if (account && isSafetyRefusalFailure(input, failure)) {
     pool?.advanceAccount(account.id, family, input.activeModel)
   }
-  // Account-scoped failures must not let the retry land back on the
-  // account that could not serve this turn. One rotation per failure:
-  //  - NETWORK / OVERLOADED: transport blip or capacity refusal. Nothing
-  //    was spent, so NO cooldown — a 15-minute penalty would only shrink
-  //    the pool.
-  //  - AUTH: the account is marked authRequired below, which already
-  //    excludes it from rotation; rotating here makes the intent explicit.
-  // Account-scoped failures that must advance the pointer so the retry tries another account:
-  //  - RATE_LIMIT: account quota spent (cooldown applied in recordFailure above)
-  //  - NETWORK / AUTH: transport blip or dead login for this specific account
-  // Server capacity overload (OVERLOADED / 503 / 529): Google-side pressure.
-  // We deliberately STAY on the current account with exponential backoff rather
-  // than rotating, protecting healthy accounts in the pool from cascaded exhaustion.
-  //
-  // A transport failure only belongs on that list when the accounts have
-  // SEPARATE egress. With one shared proxy the failure says nothing about
-  // the account: rotating repoints the session, drops the conversation
-  // binding and spends the rotation budget a quota hop needs.
+  // Stay on server overload and shared-egress network failures. Moving
+  // the account would discard the binding without changing the failing path.
   const sharedEgressNetwork = failure.code === Err.NETWORK && input.sharesSingleEgress()
   const rotateAway = !outcome.aborted && failure.code !== Err.RATE_LIMIT
     && failure.code !== Err.OVERLOADED
@@ -568,51 +561,6 @@ function emitRunTelemetry(input: FinalizeInput): void {
     model: input.model,
     tokenSpeed: input.rec.speedStats(),
   })
-}
-
-// ---- shared helpers (moved verbatim from adapter.ts) ----------------------
-
-/** Settlement can precede the mapper consuming the final step. Use recorded
- * per-call usage for the comparison; result envelopes can be cumulative. */
-function resolveInputTokens({ rec, acpResultUsage }: FinalizeInput, binding: SessionBinding | undefined): number | undefined {
-  let envelope: number | undefined
-  for (let i = rec.length - 1; i >= 0; i--) {
-    const event = rec.eventAt(i)
-    if (acpResultUsage && event?.kind === 'result') envelope ??= calcPromptTokens(event.usage)
-    if (event?.kind !== 'step' || !event.usage) continue
-    const measured = calcPromptTokens(event.usage)
-    if (measured !== undefined) return measured
-  }
-  return calcPromptTokens(rec.lastUsage) ?? envelope ?? binding?.lastInputTokens
-}
-
-/** First measured prompt occupancy of a fresh conversation's turn: later steps
- * include tool outputs accumulated mid-turn and would overstate fixed overhead. */
-function resolveFirstInputTokens({ rec, acpResultUsage }: FinalizeInput): number | undefined {
-  for (let i = 0; i < rec.length; i++) {
-    const event = rec.eventAt(i)
-    if (event?.kind !== 'step' || !event.usage) continue
-    const measured = calcPromptTokens(event.usage)
-    if (measured !== undefined) return measured
-  }
-  if (acpResultUsage) {
-    for (let i = 0; i < rec.length; i++) {
-      const event = rec.eventAt(i)
-      if (event?.kind !== 'result') continue
-      const measured = calcPromptTokens(event.usage)
-      if (measured !== undefined) return measured
-    }
-  }
-  return calcPromptTokens(rec.lastUsage)
-}
-
-export function calcPromptTokens(usage: RawUsage | null | undefined): number | undefined {
-  if (!usage) return undefined
-  const input = typeof usage.input_tokens === 'number' && usage.input_tokens > 0 ? usage.input_tokens : 0
-  const cacheRead = typeof usage.cache_read_tokens === 'number' && usage.cache_read_tokens > 0 ? usage.cache_read_tokens : 0
-  const cacheWrite = typeof usage.cache_write_tokens === 'number' && usage.cache_write_tokens > 0 ? usage.cache_write_tokens : 0
-  const totalPrompt = input + cacheRead + cacheWrite
-  return totalPrompt > 0 ? totalPrompt : undefined
 }
 
 /** Merge newly forwarded attachment ids into a bounded, oldest-first list. */

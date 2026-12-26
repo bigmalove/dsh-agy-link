@@ -134,12 +134,14 @@ export async function restoreAcpSession(
   addDirs?: readonly string[],
   signal?: AbortSignal,
   mcpServers: readonly AcpStdioMcpServer[] = [],
+  systemPromptAppend?: string,
 ): Promise<{ sessionId: string; status: AcpSessionOpenStatus } | null> {
   if (signal?.aborted) throw new Error('ACP session restore aborted')
   const baseParams: Record<string, unknown> = {
     sessionId,
     cwd,
     mcpServers,
+    ...(systemPromptAppend?.trim() ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } } : {}),
     ...(addDirs && addDirs.length > 0 ? { additionalDirectories: [...addDirs] } : {}),
   }
   try {

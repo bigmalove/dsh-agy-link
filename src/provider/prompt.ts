@@ -1,7 +1,7 @@
 import { projectStepTools } from '../common/bridge-tools.ts'
 import { buildForcedToolChoiceHint, needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
-import { lastHistoryIndex } from './history-boundary.ts'
+import { trailingSpanOf } from './history-boundary.ts'
 import { transferReceipt } from './context-transfer-file.ts'
 // Prompt assembly (ADR-7): turn DSH messages into the single agy prompt for
 // this hop (trailing user/tool selection, binding lookup/invalidation, history
@@ -147,25 +147,17 @@ function prepareRoutingAndSystem(
     forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog,
   )
   const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
-  const useAcpSlot = !input.cli && (options.agyTransport ?? cfg.transport) === 'acp' && cfg.stripAgySystemPrompt && bindingForDelta === undefined && delta !== undefined && delta.system.trim() !== ''
-  const systemPromptAppend = useAcpSlot ? delta.system : undefined
-  if (useAcpSlot && delta) delta.system = ''
+  // agy 1.6.1 does not reload the session/new append from disk. Reapply
+  // the same static prefix on resume without copying it into the user turn.
+  const acpSlot = !input.cli && (options.agyTransport ?? cfg.transport) === 'acp' && cfg.stripAgySystemPrompt
+  const restoring = Boolean(bindingForDelta?.replayStoryTail)
+  const append = acpSlot && delta && (!bindingForDelta || restoring)
+    ? (restoring && !delta.system ? makeDelta().system : delta.system) : undefined
+  const systemPromptAppend = append?.trim() ? append : undefined
+  if (systemPromptAppend && delta) delta.system = ''
   const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
   const reservedSystemBytes = utf8Bytes(routing) + utf8Bytes(prefix) + (prefix !== '' ? 4 : 0)
   return { routing, delta, makeDelta, reservedSystemBytes, systemPromptAppend }
-}
-
-/** Index of the last assistant message plus the user/tool messages after it. */
-function trailingSpanOf(messages: readonly Message[]): { lastAssistantIdx: number; trailingUser: Message[] } {
-  const lastAssistantIdx = lastHistoryIndex(messages)
-  // Include tool-role messages (dsh-llm 0.1.7+) in the trailing span. A
-  // post-tool hop's trailing run is otherwise empty and the call is dispatched
-  // with no task at all (issue #34).
-  const trailingUser = messages.slice(lastAssistantIdx + 1).filter((m) => {
-    const role = (m as { role?: string }).role
-    return role === 'user' || role === 'tool'
-  })
-  return { lastAssistantIdx, trailingUser }
 }
 
 /**
@@ -356,7 +348,11 @@ function buildBranchPrompt(input: BranchPromptInput): { prompt: string; digest: 
     }
   }
 
-  return { prompt: buildChatPromptText({ binding, lastAssistantIdx, messages, isAux: ctx.isAux }), digest: binding === undefined ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign' }
+  const seed = binding === undefined || (binding.replayStoryTail && !binding.story?.turns.length)
+  return {
+    prompt: buildChatPromptText({ binding, lastAssistantIdx, messages, isAux: ctx.isAux }),
+    digest: seed ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign',
+  }
 }
 
 interface ChatPromptInput {
@@ -563,7 +559,7 @@ async function applyContextDigest(input: DigestInput): Promise<{
   const currentConvId = binding.conversationId
   const span = messages
     .slice(from, end)
-    .filter((m) => m.role !== 'assistant' || isForeignAssistant(m, currentConvId))
+    .filter((m) => binding.replayStoryTail || m.role !== 'assistant' || isForeignAssistant(m, currentConvId))
   let out = prompt
   let stagedIds: string[] = []
   let coveredHistory = false

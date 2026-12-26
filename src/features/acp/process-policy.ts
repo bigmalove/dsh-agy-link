@@ -4,6 +4,8 @@ import { isWslUncPath } from '../../domain/credentials/docs.ts'
 import type { AcpProcess } from './client.ts'
 
 export interface ProcessRequest {
+  /** A rewindable story owns its process, including the original identity log. */
+  storyKey?: string
   bin: string
   cwd: string
   env?: NodeJS.ProcessEnv
@@ -34,7 +36,7 @@ export function processKey(opts: ProcessRequest): string {
   const scoped = !scope ? '' : (session ? '|session:' : '|scope:') + createHash('sha256').update(session || scope).digest('hex')
   const signature = createHash('sha256').update(JSON.stringify([
     base, opts.bin, opts.cwd, [...new Set(opts.addDirs)].sort(), opts.preemptAutoUpdate !== false,
-    opts.expectedEmail, !!opts.expectedIsolated, !!opts.usesSharedSlot, !!opts.multiplex,
+    opts.expectedEmail, !!opts.expectedIsolated, !!opts.usesSharedSlot, !!opts.multiplex, opts.storyKey,
     opts.env?.HOME, opts.env?.USERPROFILE, opts.env?.XDG_CONFIG_HOME,
   ])).digest('hex')
   return base.join('|') + wsl + scoped + '|startup:' + signature
