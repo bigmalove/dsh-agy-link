@@ -372,3 +372,27 @@ test('native web routing validates a boolean setting and reports its effective v
   const status = (await s.call('/plugins/agy-link/status', fakeReq('GET', '/'))).json() as Record<string, unknown>
   assert.equal(status.mcpNativeWeb, true)
 })
+test('mcpConfigScope and mcpUseHostToolPolicy validate writes and expose effective status values', async () => {
+  const writes: Array<[string, unknown]> = []
+  const s = setup(
+    { setOverride: (k: string, v: unknown) => writes.push([k, v]) },
+    { mcpConfigScope: 'acp', mcpUseHostToolPolicy: true },
+  )
+  const setKey = (key: string, value: unknown) => s.call('/plugins/agy-link/config', fakeReq('POST', '/', { key, value }))
+  for (const valid of ['global', 'workspace', 'both', 'acp']) {
+    assert.equal((await setKey('mcpConfigScope', valid)).status(), 200)
+  }
+  assert.equal((await setKey('mcpConfigScope', 'invalid')).status(), 400)
+  assert.equal((await setKey('mcpUseHostToolPolicy', true)).status(), 200)
+  assert.equal((await setKey('mcpUseHostToolPolicy', 'yes')).status(), 400)
+  assert.deepEqual(writes, [
+    ['mcpConfigScope', 'global'],
+    ['mcpConfigScope', 'workspace'],
+    ['mcpConfigScope', 'both'],
+    ['mcpConfigScope', 'acp'],
+    ['mcpUseHostToolPolicy', true],
+  ])
+  const status = (await s.call('/plugins/agy-link/status', fakeReq('GET', '/'))).json() as Record<string, unknown>
+  assert.equal(status.mcpConfigScope, 'acp')
+  assert.equal(status.mcpUseHostToolPolicy, true)
+})
