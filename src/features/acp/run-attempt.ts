@@ -26,7 +26,7 @@ import type { AcpSessionPool } from './pool.ts'
 import type { AcpStdioMcpServer } from './session-ops.ts'
 import { bindAttemptRoute, configureRouteEnv, openOwnedSession } from './session-routes.ts'
 import { buildEmptyAcpTurnMessage, buildPromptFailure, cancelledAcpOutcome } from './prompt-failure.ts'
-import { acpPromptResultToAgyEvent, acpUpdateToAgyEvents, createAcpStreamState } from './protocol.ts'
+import { acpPromptResultToAgyEvent, acpUpdateToAgyEvents, appendAcpText, createAcpStreamState, resetAcpText } from './protocol.ts'
 import { rebuildAcpSession } from './rebuild.ts'
 import {
   applyThinkingOnlyNoReplyFallback, buildAcpPromptOutcome, identityFailureKind, isAgyFailureBanner,
@@ -261,8 +261,8 @@ async function runAcpPrompt(opts: {
         emitHoldNotice: (stepKey, text, raw) => recorder.rec.append({ kind: 'step', stepKey, stepKind: 'subagent', text, raw }),
         emitSyntheticText: (stepKey, text) => {
           streamState.textSeq++
-          if (streamState.accumulatedText !== '' && !streamState.accumulatedText.endsWith('\n')) streamState.accumulatedText += '\n\n'
-          streamState.accumulatedText += text
+          if (streamState.accumulatedText !== '' && !streamState.accumulatedText.endsWith('\n')) appendAcpText(streamState, '\n\n')
+          appendAcpText(streamState, text)
           emittedAny = true
           for (const item of bannerGate.push({ kind: 'step', stepKey, stepKind: 'text', text, conversationId: sid }, {})) {
             emitEvent(item.ev, item.update)
@@ -290,7 +290,7 @@ async function runAcpPrompt(opts: {
       flags: readFlags,
       canRetryTurn,
       nudgeAndRefresh: async () => {
-        streamState.accumulatedText = ''
+        resetAcpText(streamState)
         trailingSawText = false
         trailingSawThinking = false
         banners.reset()

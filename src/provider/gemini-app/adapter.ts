@@ -34,6 +34,7 @@ import {
   watchHandoffJob,
   type HandoffStreamEvent,
 } from '../../runtime/gemini-app/handoff-watcher.ts'
+import { StreamHistory } from '../../common/stream-cap.ts'
 
 export interface GeminiTaskAdapterDeps {
   readonly pool: GeminiAppPool
@@ -373,7 +374,7 @@ export class GeminiTaskAdapter extends LlmAdapter {
     idleTimeoutMs: number,
   ): AsyncIterable<StreamChunk, { blockStarted: boolean; accumulatedText: string }> {
     let blockStarted = false
-    let accumulatedText = ''
+    const history = new StreamHistory()
     let emittedFinalResult = false
     for await (const evt of observeTaskEvents(spec, driver, account, signal, idleTimeoutMs)) {
       if (evt.kind === 'progress' && evt.progress) {
@@ -383,7 +384,7 @@ export class GeminiTaskAdapter extends LlmAdapter {
             blockStarted = true
             yield { type: 'block-start', index: 0, blockType: 'text' }
           }
-          accumulatedText += p.deltaText
+          history.append(p.deltaText)
           yield { type: 'text-delta', index: 0, text: p.deltaText }
         }
         if (p.phase === 'awaiting_takeover') {
@@ -398,25 +399,25 @@ export class GeminiTaskAdapter extends LlmAdapter {
             blockStarted = true
             yield { type: 'block-start', index: 0, blockType: 'text' }
           }
-          accumulatedText += note
+          history.append(note)
           yield { type: 'text-delta', index: 0, text: note }
         }
         if (p.phase === 'failed') {
           throw new Error(p.errorCode ?? p.message ?? 'Gemini App task failed')
         }
       } else if (evt.kind === 'result' && evt.resultMarkdown !== undefined && !emittedFinalResult) {
-        const delta = computeResultDelta(evt.resultMarkdown, accumulatedText)
+        const delta = evt.resultMarkdown.trim() === '' ? '' : history.delta(evt.resultMarkdown, (prev, next) => computeResultDelta(next, prev), '\n\n')
         if (delta) {
           emittedFinalResult = true
           if (!blockStarted) {
             blockStarted = true
             yield { type: 'block-start', index: 0, blockType: 'text' }
           }
-          accumulatedText += delta
+          history.append(delta)
           yield { type: 'text-delta', index: 0, text: delta }
         }
       }
     }
-    return { blockStarted, accumulatedText }
+    return { blockStarted, accumulatedText: history.text }
   }
 }
