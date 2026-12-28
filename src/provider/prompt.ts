@@ -26,6 +26,7 @@ import { ASK_BRIDGE_PREFIX, askAnswerPrompt, askQuestionsOfCall } from '../host/
 import { stagedAttachmentRoutingHint, stageHistoricalAttachments, stageLivePromptMedia } from './history-media.ts'
 import { plannedWatermarks, systemDelta, systemPrefix, type SystemWatermarks } from './system-budget.ts'
 import { deliverSystemPrompt } from './system-delivery.ts'
+import { discoverAgyNativeSkillNames } from './workspace-skills.ts'
 import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-slash.ts'
 import type { PurposePolicy } from './purpose-policy.ts'
 import { currentTurnHumanMessages } from './prompt-identity.ts'
@@ -145,9 +146,8 @@ function prepareRoutingAndSystem(
     || (ctx.isCustomAux && typeof options.system === 'string' && options.system.trim() !== '')
     || (options.agyPreserveCompactionPrompt === true && typeof options.system === 'string' && options.system.trim() !== '')
   const skillCatalog = !isAux && bridge?.skill ? options.messages.findLast(isSkillCatalog) : undefined
-  const makeDelta = (previous?: SessionBinding) => systemDelta(
-    forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog,
-  )
+  const nativeSkillNames = skillCatalog && !ctx.neutralAuxWorkspace ? discoverAgyNativeSkillNames([ctx.workspaceRoot]) : undefined
+  const makeDelta = (previous?: SessionBinding) => systemDelta(forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog, nativeSkillNames)
   const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
   // agy 1.6.1 does not reload the session/new append from disk. Reapply
   // the same static prefix on resume without copying it into the user turn.
