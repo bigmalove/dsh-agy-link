@@ -44,7 +44,7 @@ test('buildPromptPlan keeps leading agy slash command at character 0 even with s
   const dir = mkdtempSync(join(tmpdir(), 'agy-slash-prompt-'))
   try {
     const store = new SessionStore(join(dir, 'sessions.json'))
-    const cfg = { ...defaultConfig(), forwardSystemPrompt: true, cloakSystemPrompt: false }
+    const inlineCfg = { ...defaultConfig(), forwardSystemPrompt: true, cloakSystemPrompt: false, stripAgySystemPrompt: false }
     const messages = [
       { role: 'user', content: [{ type: 'text', text: 'earlier q' }] },
       { role: 'assistant', content: [{ type: 'text', text: 'earlier a' }] },
@@ -52,29 +52,43 @@ test('buildPromptPlan keeps leading agy slash command at character 0 even with s
     ] as unknown as Message[]
     const ctx = resolveCallContext({
       options: { provider: PROVIDER_ID, model: 'gemini-3.8-flash', sessionId: 's-prompt' as never, system: 'Be concise.', messages },
-      cfg,
+      cfg: inlineCfg,
       bin: 'agy',
       cwd: dir,
       warnOnce: () => {},
     })
+    const planDeps = {
+      store,
+      getActiveRun: () => undefined,
+      recentlyCompactedSessions: new Map(),
+      deliverContext: async (d: string) => d,
+    }
     const plan = await buildPromptPlan({
       options: { provider: PROVIDER_ID, model: 'gemini-3.8-flash', sessionId: 's-prompt' as never, system: 'Be concise.', messages },
-      cfg,
+      cfg: inlineCfg,
       ctx,
       policy: purposePolicy(ctx),
       account: undefined,
       model: 'gemini-3.8-flash',
       activeModel: 'gemini-3.8-flash',
-      deps: {
-        store,
-        getActiveRun: () => undefined,
-        recentlyCompactedSessions: new Map(),
-        deliverContext: async (d) => d,
-      },
+      deps: planDeps,
     })
     assert.ok(plan.prompt.startsWith('/plan design login flow'), `expected prompt to start with /plan, got: ${plan.prompt.slice(0, 80)}`)
     assert.match(plan.prompt, /System instructions:\nBe concise\./)
     assert.match(plan.prompt, /earlier q/)
+
+    const cfg = { ...defaultConfig(), forwardSystemPrompt: true, cloakSystemPrompt: false }
+    const acpCtx = resolveCallContext({
+      options: { provider: PROVIDER_ID, model: 'gemini-3.8-flash', sessionId: 's-prompt' as never, system: 'Be concise.', messages },
+      cfg, bin: 'agy', cwd: dir, warnOnce: () => {},
+    })
+    const acpPlan = await buildPromptPlan({
+      options: { provider: PROVIDER_ID, model: 'gemini-3.8-flash', sessionId: 's-prompt' as never, system: 'Be concise.', messages },
+      cfg, ctx: acpCtx, policy: purposePolicy(acpCtx), account: undefined,
+      model: 'gemini-3.8-flash', activeModel: 'gemini-3.8-flash', deps: planDeps,
+    })
+    assert.ok(acpPlan.prompt.startsWith('/plan design login flow'))
+    assert.equal(acpPlan.systemPromptAppend, 'Be concise.')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -20,7 +20,7 @@ function snapshot(plugin: string, value: string): Message {
 function fixture(key: string, deps: Partial<AgyAdapterDeps> = {}, promptMaxBytes = AGY_PROMPT_SAFE_BYTES) {
   process.env.DSH_HOME = workDir
   process.env.FAKE_AGY_MODE = 'ok'
-  const { adapter, store, argsFile } = makeAdapter({ forwardSystemPrompt: true, cloakSystemPrompt: false, transport: deps.runAcp ? 'acp' : 'cli', promptMaxBytes }, deps)
+  const { adapter, store, argsFile } = makeAdapter({ forwardSystemPrompt: true, cloakSystemPrompt: false, stripAgySystemPrompt: false, transport: deps.runAcp ? 'acp' : 'cli', promptMaxBytes }, deps)
   process.env.FAKE_AGY_ARGS_FILE = argsFile
   async function send(system: string, user: string, snapshots: Message[] = []) {
     const { chunks } = await runTurn(adapter, [...snapshots, msg('user', user)], { system, sessionId: key as never })
@@ -200,6 +200,40 @@ test('CLI fallback after an ACP reset sends the fresh system and snapshots witho
   assert.match(rebuiltPrompt, /role obligations[\s\S]*current roster[\s\S]*new request/)
   assert.equal(next.prompt, rebuiltPrompt)
   assert.ok(!next.args.includes('--conversation'))
+})
+
+test('CLI fallback after an ACP reset restores system prompt when stripAgySystemPrompt is enabled', async () => {
+  process.env.DSH_HOME = workDir
+  process.env.FAKE_AGY_MODE = 'ok'
+  let reopenAppend: string | undefined
+  const { adapter, store, argsFile } = makeAdapter(
+    { forwardSystemPrompt: true, cloakSystemPrompt: false, stripAgySystemPrompt: true, transport: 'acp' },
+    {
+      runAcp: async (deps, input) => {
+        if (input.binding) {
+          await rebuildAcpSession({
+            deps, input, previousSid: 'replacement', workspaceRoot: workDir,
+            proc: {
+              openSession: async (opts: { systemPromptAppend?: string }) => {
+                reopenAppend = opts.systemPromptAppend
+                return { sessionId: 'new' }
+              },
+            } as never,
+          })
+        }
+        return null
+      },
+    },
+  )
+  process.env.FAKE_AGY_ARGS_FILE = argsFile
+  const snaps = [snapshot('roster', 'current roster')]
+  await runTurn(adapter, [...snaps, msg('user', 'start')], { system: 'role obligations', sessionId: 'rebuilt-strip' as never })
+  await waitFor(() => store.get('rebuilt-strip')?.sentSystemHash)
+  await runTurn(adapter, [...snaps, msg('user', 'new request')], { system: 'role obligations', sessionId: 'rebuilt-strip' as never })
+  const args: string[] = JSON.parse(readFileSync(argsFile, 'utf8'))
+  assert.equal(reopenAppend, 'role obligations')
+  assert.ok(!args.includes('--conversation'))
+  assert.match(args[args.indexOf('-p') + 1]!, /role obligations[\s\S]*current roster[\s\S]*new request/)
 })
 
 test('long static paragraphs spill before the role policy and SDK index between them', async () => {

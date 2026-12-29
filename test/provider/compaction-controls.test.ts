@@ -82,7 +82,7 @@ test('agyPreserveCompactionPrompt forwards the host system prompt and skips the 
   const dir = mkdtempSync(join(tmpdir(), 'agy-compaction-preserve-'))
   try {
     const store = new SessionStore(join(dir, 'sessions.json'))
-    const plan = await buildPromptPlan({
+    const baseInput = {
       options: {
         provider: 'antigravity',
         model: 'gemini-4-hydrogen',
@@ -101,12 +101,17 @@ test('agyPreserveCompactionPrompt forwards the host system prompt and skips the 
         store,
         getActiveRun: () => undefined,
         recentlyCompactedSessions: new Map(),
-        deliverContext: async (d) => d,
+        deliverContext: async (d: string) => d,
       },
-    })
-    assert.match(plan.prompt, /请输出中文剧情摘要/, 'host compaction instructions must be forwarded')
+    }
+    const plan = await buildPromptPlan(baseInput)
+    assert.match(plan.systemPromptAppend ?? '', /请输出中文剧情摘要/, 'host compaction instructions must be forwarded via ACP system slot')
     assert.doesNotMatch(plan.prompt, /You are an automated summarizer/)
     assert.match(plan.prompt, /第三幕：离开/)
+
+    const cliPlan = await buildPromptPlan({ ...baseInput, cli: true })
+    assert.match(cliPlan.prompt, /请输出中文剧情摘要/, 'host compaction instructions must be inlined on CLI')
+    assert.equal(cliPlan.systemPromptAppend, undefined)
 
     // Without the opt-in the legacy summarizer template (and no host system) is used.
     const legacy = await buildPromptPlan({

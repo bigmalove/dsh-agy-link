@@ -202,6 +202,7 @@ export async function startAttemptProcess(
  * of editing user text or acknowledging an ACP-only catalog on the fallback. */
 export async function prepareCliFallback(input: AttemptInput, deps: AttemptDeps, slot: AttemptSlot) {
   if (!input.cliPromptPlan) return
+  if (!input.systemPromptAppend && !input.commitStoryTail && input.cfg.mcpConfigScope !== 'acp') return
   const previous = input.prompt
   try {
     const plan = await input.cliPromptPlan(!input.binding)
@@ -213,7 +214,8 @@ export async function prepareCliFallback(input: AttemptInput, deps: AttemptDeps,
       prompt = withInterruptionNotice(prompt, budget)
     }
     Object.assign(input, {
-      prompt, addDirs: plan.addDirs, stagedImages: plan.stagedImages, newlySentImageIds: plan.newlySentImageIds,
+      prompt, seedPrompts: plan.seedPrompts, systemPromptAppend: undefined,
+      addDirs: plan.addDirs, stagedImages: plan.stagedImages, newlySentImageIds: plan.newlySentImageIds,
       systemWatermarks: plannedWatermarks(plan), bridgeRoute: undefined,
     })
   } catch (error) {

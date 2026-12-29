@@ -291,7 +291,7 @@ test('buildPromptPlan auto-forwards system prompt and appends toolChoice hint ev
   const dir = mkdtempSync(join(tmpdir(), 'agy-handoff-prompt-'))
   try {
     const store = new SessionStore(join(dir, 'sessions.json'))
-    const plan = await buildPromptPlan({
+    const baseInput = {
       bridgeServer: 'dsh_bridge_9999',
       options: {
         provider: 'antigravity',
@@ -316,7 +316,7 @@ test('buildPromptPlan auto-forwards system prompt and appends toolChoice hint ev
         isAux: false,
         translateSession: null,
         isTranslateSession: false,
-        permissionMode: 'skip',
+        permissionMode: 'skip' as const,
         sessionKey: 'sess-auto',
         workspaceRoot: dir,
         neutralAuxWorkspace: false,
@@ -331,12 +331,17 @@ test('buildPromptPlan auto-forwards system prompt and appends toolChoice hint ev
         store,
         getActiveRun: () => undefined,
         recentlyCompactedSessions: new Map(),
-        deliverContext: async (d) => d,
+        deliverContext: async (d: string) => d,
       },
-    })
-    assert.match(plan.prompt, /必须调用 submit_story/)
+    }
+    const plan = await buildPromptPlan(baseInput)
+    assert.match(plan.systemPromptAppend ?? '', /必须调用 submit_story/)
     assert.match(plan.prompt, /\[DSH tool requirement\]/)
     assert.match(plan.prompt, /`submit_story`/)
+
+    const cliPlan = await buildPromptPlan({ ...baseInput, cli: true })
+    assert.match(cliPlan.prompt, /必须调用 submit_story/)
+    assert.equal(cliPlan.systemPromptAppend, undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -498,7 +503,7 @@ test('agyFileAttachmentTool routes non-image files to host MCP tool without stag
         isAux: false,
         translateSession: null,
         isTranslateSession: false,
-        permissionMode: 'skip',
+        permissionMode: 'skip' as const,
         sessionKey: 'sess-file-tool',
         workspaceRoot: dir,
         neutralAuxWorkspace: false,

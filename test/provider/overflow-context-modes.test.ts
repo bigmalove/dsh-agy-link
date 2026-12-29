@@ -75,6 +75,7 @@ async function planWithMode(
   dir: string,
   mode: 'chunked' | 'archive' | 'inline',
   system = 'SYSTEM-POLICY-MARKER ' + '规则条目。'.repeat(1200),
+  cli = false,
 ) {
   const store = new SessionStore(join(dir, 'sessions.json'))
   const deps: PromptPlanDeps = {
@@ -85,6 +86,7 @@ async function planWithMode(
   }
   const ctx = makeCallCtx(`sess-${mode}`, cfg)
   return buildPromptPlan({
+    cli,
     options: {
       messages,
       system,
@@ -132,7 +134,8 @@ test('agyOverflowContextMode=chunked delivers full 260KB backstory across seed c
     }
     assert.doesNotMatch(plan.prompt, /system instructions elided/, 'final prompt must not trigger middle elision')
 
-    const allSent = [...plan.seedPrompts, plan.prompt].join('\n')
+    assert.match(plan.systemPromptAppend ?? '', /SYSTEM-POLICY-MARKER/, 'system policy stays in ACP system slot')
+    const allSent = [plan.systemPromptAppend ?? '', ...plan.seedPrompts, plan.prompt].join('\n')
     for (const marker of [
       'SYSTEM-POLICY-MARKER',
       'BACKSTORY-START-MARKER',
@@ -161,8 +164,12 @@ test('agyOverflowContextMode=archive spills full >40KB backstory to a .txt file 
     assert.match(plan.prompt, /\[BACKGROUND CONTEXT/)
     assert.match(plan.prompt, /\.txt\n/, 'archive pointer should use a .txt file')
     assert.match(plan.prompt, /context-recovery exception/, 'archive notice must override generic no-tool hints')
-    assert.match(plan.prompt, /SYSTEM-POLICY-MARKER/, 'system policy stays inline')
+    assert.match(plan.systemPromptAppend ?? '', /SYSTEM-POLICY-MARKER/, 'system policy stays in ACP system slot')
     assert.match(plan.prompt, /TURN84-CH2-TAIL/, 'newest turn stays inline')
+
+    const cliPlan = await planWithMode(messages, cfg, join(home, 'state-cli'), 'archive', undefined, true)
+    assert.ok(utf8Bytes(cliPlan.prompt) <= 150_000, `CLI live prompt must stay <= 150KB, got ${utf8Bytes(cliPlan.prompt)}`)
+    assert.match(cliPlan.prompt, /SYSTEM-POLICY-MARKER/, 'system policy stays inline on CLI')
 
     const transferRoot = join(home, 'agy-link', 'context-transfer')
     const sessionDirs = readdirSync(transferRoot).map((d) => join(transferRoot, d))

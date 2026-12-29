@@ -23,10 +23,10 @@ const user = (text: string): Message => ({ role: 'user', content: [{ type: 'text
 const PENDING_END = '"PENDING_CALL_END_7f3a9c"}'
 const POLICY = 'REVIEW_POLICY: You are the final authorization reviewer for exactly one pending tool call.'
 
-async function buildReviewPlan(messages: Message[]): Promise<string> {
+async function buildReviewPlan(messages: Message[], stripAgySystemPrompt = false) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-review-prompt-'))
   try {
-    const cfg = { ...defaultConfig(), forwardSystemPrompt: false, cloakSystemPrompt: false }
+    const cfg = { ...defaultConfig(), forwardSystemPrompt: false, cloakSystemPrompt: false, stripAgySystemPrompt }
     const options = { provider: PROVIDER_ID, model: 'gemini-3.8-flash', sessionId: 's-review' as never, system: POLICY, messages }
     const ctx = resolveCallContext({ options, cfg, bin: 'agy', cwd: dir, warnOnce: () => {} })
     assert.equal(ctx.isReview, true, 'fixture must be recognised as a review request')
@@ -40,7 +40,7 @@ async function buildReviewPlan(messages: Message[]): Promise<string> {
         deliverContext: async (digest) => digest,
       },
     })
-    return plan.prompt
+    return plan
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -51,7 +51,7 @@ const pendingCall = (): string => '{"type":"pending-tool-call","tool":"write","a
 
 test('issue #221: the pending tool call survives when the retained history overflows the budget', async () => {
   const messages = [user('ENVIRONMENT: cwd=/repo'), ...Array.from({ length: 14 }, (_, i) => user(retainedItem(i))), user(pendingCall())]
-  const prompt = await buildReviewPlan(messages)
+  const { prompt } = await buildReviewPlan(messages)
 
   assert.ok(utf8Bytes(prompt) <= AGY_PROMPT_SAFE_BYTES, `must fit the single-message budget (${utf8Bytes(prompt)} B)`)
   assert.ok(prompt.endsWith(PENDING_END), 'the pending call is what the reviewer must judge — it cannot be cut')
@@ -63,7 +63,7 @@ test('issue #221: the pending tool call survives when the retained history overf
 
 test('a request that already fits is returned untouched', async () => {
   const messages = [user('ENVIRONMENT: cwd=/repo'), user(retainedItem(0)), user(pendingCall())]
-  const prompt = await buildReviewPlan(messages)
+  const { prompt } = await buildReviewPlan(messages)
   assert.doesNotMatch(prompt, /…\[(elided|truncated)/)
   assert.ok(prompt.endsWith(pendingCall()))
 })
@@ -73,7 +73,7 @@ test('a pending call nearly filling the budget keeps the policy and both of its 
   // request itself (tool name and the end of the arguments stay readable)
   // rather than dropping the policy or the call's tail.
   const huge = '{"type":"pending-tool-call","tool":"write","args":{"content":"' + 'y'.repeat(190_000) + '"},' + PENDING_END
-  const prompt = await buildReviewPlan([user('ENVIRONMENT: cwd=/repo'), user(huge)])
+  const { prompt } = await buildReviewPlan([user('ENVIRONMENT: cwd=/repo'), user(huge)])
   assert.ok(utf8Bytes(prompt) <= AGY_PROMPT_SAFE_BYTES, `must fit the budget (${utf8Bytes(prompt)} B)`)
   assert.ok(prompt.startsWith('System instructions:\n' + POLICY), 'policy is never dropped')
   assert.match(prompt, /"tool":"write"/, 'the head of the call is kept')
@@ -91,4 +91,13 @@ test('a small budget still keeps the final message: the head reserve scales with
   assert.ok(utf8Bytes(out) <= 20_000, `fits the budget (${utf8Bytes(out)} B)`)
   assert.ok(out.endsWith(last), 'a request that fits the budget is never dropped')
   assert.ok(out.startsWith('System instructions:'), 'the head keeps its start')
+})
+
+test('default stripAgySystemPrompt routes review policy to ACP systemPromptAppend while preserving pending tail', async () => {
+  const messages = [user('ENVIRONMENT: cwd=/repo'), ...Array.from({ length: 14 }, (_, i) => user(retainedItem(i))), user(pendingCall())]
+  const plan = await buildReviewPlan(messages, true)
+  assert.equal(plan.systemPromptAppend, POLICY)
+  assert.ok(utf8Bytes(plan.prompt) <= AGY_PROMPT_SAFE_BYTES, `must fit budget (${utf8Bytes(plan.prompt)} B)`)
+  assert.match(plan.prompt, /ENVIRONMENT: cwd=\/repo/)
+  assert.ok(plan.prompt.endsWith(PENDING_END))
 })
