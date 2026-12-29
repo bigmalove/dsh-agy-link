@@ -366,8 +366,7 @@ export class BridgeSteps {
       this.pauseDispatch(step)
       assembly.signal.removeEventListener('abort', onTurnAbort)
       const wasActive = token !== undefined && this.active.get(token) === step
-      // A clean continuation handoff hands in-flight calls to `assembly.signal`
-      // instead of killing them (issue #282); every other release still aborts.
+      // Hand in-flight calls to `assembly.signal` on clean handoff (#282).
       if (opts?.keepStepAlive !== true) stop.abort()
       if (wasActive && token !== undefined) this.revoke(token)
       releaseHandoff()
@@ -392,9 +391,7 @@ export class BridgeSteps {
       }
       const pending = heldUntil
       heldUntil = undefined
-      void pending.finally(() => {
-        release()
-      })
+      void pending.finally(() => release())
       return false
     }
     const bind = (key: string) => {
@@ -402,10 +399,7 @@ export class BridgeSteps {
       if (this.assemblies.get(agent) !== assembly) throw new Error('The host step has ended')
       if (this.leases.get(agent) !== entry) throw new Error('The host step has been superseded')
       let owner = this.owners.get(agent)
-      // A bare (non-ACP) route keyed only by account must not lend its token to
-      // a different turn of the same agent: a call queued in the old turn would
-      // otherwise resolve the new turn's step after dequeue. Pin the turn signal
-      // so each turn mints a fresh token while a same-turn step handoff keeps it.
+      // Pin non-ACP bare routes by turn signal so old queued calls cannot cross turns (#425).
       if (!owner || owner.key !== key || (pinTurn && owner.turnSignal !== assembly.signal)) {
         if (owner) this.revoke(owner.token)
         owner = { key, token: randomBytes(32).toString('hex'), turnSignal: assembly.signal }
@@ -414,15 +408,9 @@ export class BridgeSteps {
       token = owner.token
       const prevActive = this.active.get(token)
       if (prevActive && prevActive !== step) this.pauseDispatch(prevActive)
-      // Install the new step before releasing the handed-off lease so a
-      // concurrent /tools or /call request never observes an unbound gap.
       this.active.set(token, step)
-      // Abort the superseded step only when the admitted set really narrowed:
-      // `prevActive.stop` also drives in-flight `/call` execution signals, so a
-      // clean continuation handoff must let those calls finish (issue #282).
-      if (prevActive && prevActive !== step && !sameAdmittedTools(prevActive, step)) {
-        prevActive.stop.abort()
-      }
+      // Only abort superseded step when admitted tools narrowed (#282).
+      if (prevActive && prevActive !== step && !sameAdmittedTools(prevActive, step)) prevActive.stop.abort()
       releaseHandoff(true)
       onChange?.(token)
       return token

@@ -547,11 +547,8 @@ async function applyContextDigest(input: DigestInput): Promise<{
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
     const sourceRules = sourceKindRulesOf(cfg)
     const digest = buildDigest(messages.slice(0, lastAssistantIdx + 1), 0, cfg.contextTransferMaxChars, {
-      maxBytes: cfg.contextTransferFileMaxBytes,
-      ...digestLineCaps(cfg, overflowMode),
-      includeTaskLine: false,
-      ...(sourceRules ? { sourceRules } : {}),
-      ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
+      maxBytes: cfg.contextTransferFileMaxBytes, ...digestLineCaps(cfg, overflowMode), includeTaskLine: false,
+      ...(sourceRules ? { sourceRules } : {}), ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
     const res = await deliverHistoryDigest(digest, prompt, input)
     return { prompt: res.prompt, stagedIds: hist.stagedIds, coveredHistory: true, seedPrompts: res.seedPrompts }
@@ -584,11 +581,8 @@ async function applyContextDigest(input: DigestInput): Promise<{
     stagedIds = hist.stagedIds
     const sourceRules = sourceKindRulesOf(cfg)
     const foreignDigest = buildDigest(span, 0, cfg.contextTransferMaxChars, {
-      maxBytes: cfg.contextTransferFileMaxBytes,
-      ...digestLineCaps(cfg, overflowMode),
-      includeTaskLine: false,
-      ...(sourceRules ? { sourceRules } : {}),
-      ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
+      maxBytes: cfg.contextTransferFileMaxBytes, ...digestLineCaps(cfg, overflowMode), includeTaskLine: false,
+      ...(sourceRules ? { sourceRules } : {}), ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
     const res = await deliverHistoryDigest(foreignDigest, out, input)
     out = res.prompt

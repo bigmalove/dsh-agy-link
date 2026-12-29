@@ -279,6 +279,46 @@ export function renderSyncCustomizationsRow(props: RuntimeControlsProps): unknow
 	});
 }
 
+function renderMcpBridgeSubRows(props: RuntimeControlsProps): unknown[] {
+	const { t, status, loadingAction, setCfg } = props;
+	if (status.mcpBridge !== true) return [];
+	const configLabels = {
+		global: 'config.mcpConfigScopeGlobal',
+		workspace: 'config.mcpConfigScopeWorkspace',
+		both: 'config.mcpConfigScopeBoth',
+		acp: 'config.mcpConfigScopeAcp',
+	} as const;
+	return [
+		h(Row, {
+			left: rowCaption(t('config.mcpBridgeScope'), t('config.mcpBridgeScopeDesc')),
+			right: segGroup((['all', 'host-only'] as const).map(scope => h(Button, {
+				key: scope,
+				variant: (status.mcpBridgeScope ?? 'all') === scope ? 'segActive' : 'seg',
+				disabled: loadingAction === 'config:mcpBridgeScope',
+				onClick: () => void setCfg('mcpBridgeScope', scope),
+			}, t(scope === 'all' ? 'config.mcpScopeAll' : 'config.mcpScopeHostOnly')))),
+		}),
+		h(Row, {
+			left: rowCaption(t('config.mcpConfigScope'), t('config.mcpConfigScopeDesc')),
+			right: segGroup((['global', 'workspace', 'both', 'acp'] as const).map(scope => h(Button, {
+				key: scope,
+				variant: (status.mcpConfigScope ?? 'global') === scope ? 'segActive' : 'seg',
+				disabled: loadingAction === 'config:mcpConfigScope',
+				onClick: () => void setCfg('mcpConfigScope', scope),
+			}, t(configLabels[scope])))),
+		}),
+		boolRow({
+			t,
+			title: t('config.mcpUseHostToolPolicy'),
+			desc: t('config.mcpUseHostToolPolicyDesc'),
+			cfgKey: 'mcpUseHostToolPolicy',
+			value: status.mcpUseHostToolPolicy === true,
+			loadingAction,
+			setCfg,
+		}),
+	];
+}
+
 export function RuntimeControlsSection(props: RuntimeControlsProps): unknown {
 	const { t, status, loadingAction, setCfg, exclude } = props;
 	const [agentDraft, setAgentDraft] = useState(status.agent ?? '');
@@ -320,38 +360,7 @@ export function RuntimeControlsSection(props: RuntimeControlsProps): unknown {
 			loadingAction,
 			setCfg,
 		}),
-		status.mcpBridge === true ? h(Row, {
-			left: rowCaption(t('config.mcpBridgeScope'), t('config.mcpBridgeScopeDesc')),
-			right: segGroup((['all', 'host-only'] as const).map(scope => h(Button, {
-				key: scope,
-				variant: (status.mcpBridgeScope ?? 'all') === scope ? 'segActive' : 'seg',
-				disabled: loadingAction === 'config:mcpBridgeScope',
-				onClick: () => void setCfg('mcpBridgeScope', scope),
-			}, t(scope === 'all' ? 'config.mcpScopeAll' : 'config.mcpScopeHostOnly')))),
-		}) : null,
-		status.mcpBridge === true ? h(Row, {
-			left: rowCaption(t('config.mcpConfigScope'), t('config.mcpConfigScopeDesc')),
-			right: segGroup((['global', 'workspace', 'both', 'acp'] as const).map(scope => h(Button, {
-				key: scope,
-				variant: (status.mcpConfigScope ?? 'global') === scope ? 'segActive' : 'seg',
-				disabled: loadingAction === 'config:mcpConfigScope',
-				onClick: () => void setCfg('mcpConfigScope', scope),
-			}, t(
-				scope === 'global' ? 'config.mcpConfigScopeGlobal'
-					: scope === 'workspace' ? 'config.mcpConfigScopeWorkspace'
-					: scope === 'both' ? 'config.mcpConfigScopeBoth'
-					: 'config.mcpConfigScopeAcp',
-			)))),
-		}) : null,
-		status.mcpBridge === true ? boolRow({
-			t,
-			title: t('config.mcpUseHostToolPolicy'),
-			desc: t('config.mcpUseHostToolPolicyDesc'),
-			cfgKey: 'mcpUseHostToolPolicy',
-			value: status.mcpUseHostToolPolicy === true,
-			loadingAction,
-			setCfg,
-		}) : null,
+		...renderMcpBridgeSubRows(props),
 		status.mcpBridge === true ? boolRow({
 			t,
 			title: t('config.mcpNativeWeb'),

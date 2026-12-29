@@ -244,14 +244,8 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           bindings: Object.keys(store.all()).length,
           effortUnsupported: adapter.effortUnsupportedModels(),
         }
-        // Hash UI-relevant fields for ETag so volatile diagnostic counters
-        // (`cacheStats`, `lastRun`) do not bust 304 Not Modified on every turn,
-        // while fresh 200 responses still deliver the full diagnostic payload.
-        sendJsonWithEtag(req, res as RawRes, 200, {
-          ...uiStatus,
-          cacheStats: cacheMetrics.snapshot(),
-          lastRun,
-        }, uiStatus)
+        // Exclude volatile counters (`cacheStats`, `lastRun`) from ETag while returning them on 200.
+        sendJsonWithEtag(req, res as RawRes, 200, { ...uiStatus, cacheStats: cacheMetrics.snapshot(), lastRun }, uiStatus)
       })
 }
 

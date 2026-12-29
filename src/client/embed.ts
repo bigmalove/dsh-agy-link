@@ -349,26 +349,13 @@ export function installAgentEmbedRenderer(): () => void {
 	};
 
 	const themeObserver = typeof MutationObserver === 'function' ? new MutationObserver(() => onThemeMutation()) : null;
-	const unbindBody = observeBodyMutations(
-		(mutations) => {
-			if (hasRelevantEmbedMutation(mutations)) scheduleScan(100);
-		},
-		() => scan(),
-		{ deferWhileLoading: false, childListOnly: true, observeHref: true },
-	);
+	const unbindBody = observeBodyMutations((m) => { if (hasRelevantEmbedMutation(m)) scheduleScan(100); }, () => scan(), { deferWhileLoading: false, childListOnly: true, observeHref: true });
 	const unbindSettle = onScrollSettle(() => scheduleScan(130));
-
 	window.addEventListener('message', onMessage);
-	if (document.documentElement) {
-		themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
-	}
-
+	if (document.documentElement) themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
 	return () => {
 		window.removeEventListener?.('message', onMessage);
-		unbindBody();
-		themeObserver?.disconnect();
-		unbindSettle();
-		cancelThemePost();
+		unbindBody(); themeObserver?.disconnect(); unbindSettle(); cancelThemePost();
 		if (scanTimer !== null) clearTimeout(scanTimer);
 		frameMap.clear();
 	};
