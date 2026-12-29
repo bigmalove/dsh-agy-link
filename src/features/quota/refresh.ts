@@ -105,6 +105,7 @@ async function refreshAccountQuotaViaRest(
     modelsCatalog,
     prevQuotas: account.quotas,
     now,
+    force,
   })
   const restTier = inferAccountPlanTier({
     groups: summaryGroups,
@@ -161,7 +162,7 @@ export async function refreshAccountQuotaPipeline(
   if (!identity.ok) return null
 
   if (deps.shouldUseCli()) {
-    const cli = await tryRefreshViaCli(deps, account, identity.email, force)
+    const cli = await tryRefreshViaCli(deps, account, identity.email, force, now)
     if (cli.handled) return cli.quotas
   }
   return refreshAccountQuotaViaRest(deps, account, identity.email, force, now)

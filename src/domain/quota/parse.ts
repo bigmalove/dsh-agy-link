@@ -277,8 +277,9 @@ function fallbackFamilyRow(params: {
   resetTime: string | undefined
   now: number
   summaryAuthoritative: boolean
+  force?: boolean
 }): FamilyQuotaInfo {
-  const { fam, prevFamily, remaining, resetTime, now, summaryAuthoritative } = params
+  const { fam, prevFamily, remaining, resetTime, now, summaryAuthoritative, force = false } = params
   if (fam === 'argon') {
     return {
       ...(prevFamily ?? {}),
@@ -292,13 +293,14 @@ function fallbackFamilyRow(params: {
   if (looksLikeWeeklyWindow(resetTime, now)) {
     // A weekly reading never claims the 5-hour slot. Keep the prior lower weekly
     // value ONLY while its own reset boundary is still in the future and matches
-    // the current window; once expired or rolled over, fresh data wins cleanly.
+    // the current window; once expired, rolled over, or manually forced, fresh data wins cleanly.
     const prevResetMs = prevFamily?.weeklyResetTime ? Date.parse(prevFamily.weeklyResetTime) : Number.NaN
     const prevWeeklyActive =
       Number.isFinite(prevResetMs) &&
       prevResetMs > now &&
       (!resetTime || sameQuotaWindow(prevFamily?.weeklyResetTime, resetTime))
     const keptWeekly =
+      !force &&
       prevWeeklyActive &&
       typeof prevFamily?.weeklyFraction === 'number' &&
       prevFamily.weeklyFraction <= remaining
@@ -315,25 +317,36 @@ function fallbackFamilyRow(params: {
       updatedAt: now,
     }
   }
-  return pickFamilyQuota(
-    prevFamily,
-    { remainingFraction: remaining, resetTime, updatedAt: now },
-    summaryAuthoritative,
-  )
+  return {
+    ...pickFamilyQuota(
+      prevFamily,
+      { remainingFraction: remaining, resetTime, updatedAt: now },
+      summaryAuthoritative,
+    ),
+  }
+}
+
+function isWindowStillActive(resetTime: string | undefined, now: number): boolean {
+  if (typeof resetTime !== 'string' || resetTime.trim() === '') return false
+  const ms = Date.parse(resetTime)
+  return Number.isFinite(ms) && ms > now
 }
 
 /**
- * Keep a lower 5h/weekly fraction while the window boundary is unchanged.
+ * Keep a lower 5h/weekly fraction while the SAME active window boundary is unchanged.
  *
  * A cached `agy /usage` print arrives re-stamped with a fresh updatedAt but
  * older numbers: the CLI's background `retrieveUserQuotaSummary` refresh is
  * cancelled when the print-mode process exits. A window can only drain until
- * its reset time changes, so a higher value for the same boundary is stale by
- * construction (same rule as `keptWeekly` above, applied at the pool merge).
+ * its reset time passes or changes, so a higher value for an active matching
+ * boundary is stale by construction (same rule as `keptWeekly` above).
+ * Once the boundary has passed (`resetTime <= now`), accept fresh recovery data
+ * even if the backend repeats the expired reset timestamp.
  */
 export function keepDrainedWindows(
   prev: Partial<Record<ModelFamily, FamilyQuotaInfo>> | undefined,
   incoming: Partial<Record<ModelFamily, FamilyQuotaInfo>>,
+  now = Date.now(),
 ): Partial<Record<ModelFamily, FamilyQuotaInfo>> {
   const out: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {}
   for (const [family, next] of Object.entries(incoming) as [ModelFamily, FamilyQuotaInfo | undefined][]) {
@@ -348,16 +361,20 @@ export function keepDrainedWindows(
     }
     const merged = { ...next }
     if (
+      isWindowStillActive(before.weeklyResetTime, now) &&
       sameQuotaWindow(before.weeklyResetTime, merged.weeklyResetTime) &&
       typeof before.weeklyFraction === 'number' &&
-      (merged.weeklyFraction ?? 1) > before.weeklyFraction
+      typeof merged.weeklyFraction === 'number' &&
+      merged.weeklyFraction > before.weeklyFraction
     ) {
       merged.weeklyFraction = before.weeklyFraction
     }
     if (
+      isWindowStillActive(before.resetTime, now) &&
       sameQuotaWindow(before.resetTime, merged.resetTime) &&
       typeof before.remainingFraction === 'number' &&
-      (merged.remainingFraction ?? 1) > before.remainingFraction
+      typeof merged.remainingFraction === 'number' &&
+      merged.remainingFraction > before.remainingFraction
     ) {
       merged.remainingFraction = before.remainingFraction
     }
@@ -373,8 +390,9 @@ function ingestModelCatalog(params: {
   summaryAuthoritative: boolean
   familyQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>>
   stale5hFamilies: Set<ModelFamily>
+  force?: boolean
 }): Partial<Record<ModelFamily, ModelQuotaInfo[]>> {
-  const { modelsCatalog, prevQuotas, now, summaryAuthoritative, familyQuotas, stale5hFamilies } = params
+  const { modelsCatalog, prevQuotas, now, summaryAuthoritative, familyQuotas, stale5hFamilies, force = false } = params
   const familyModels: Partial<Record<ModelFamily, ModelQuotaInfo[]>> = {}
   for (const [modelId, entry] of Object.entries(modelsCatalog)) {
     const quotaFamily = modelFamilyOf(modelId)
@@ -410,7 +428,7 @@ function ingestModelCatalog(params: {
     const prevFamily = undoWeeklyInFiveHourSlot(prevQuotas[fam], now)
     // Fallback for family fraction if summary was unavailable.
     if (!familyQuotas[fam]) {
-      familyQuotas[fam] = fallbackFamilyRow({ fam, prevFamily, remaining, resetTime, now, summaryAuthoritative })
+      familyQuotas[fam] = fallbackFamilyRow({ fam, prevFamily, remaining, resetTime, now, summaryAuthoritative, force })
     } else {
       // Window-aware merge. `quotaInfo` carries no window label, so the
       // reset instant decides where the number belongs:
@@ -429,10 +447,12 @@ function ingestModelCatalog(params: {
       // the family name: a reading that resets more than 6 hours out cannot be
       // the rolling 5-hour bucket, so it belongs to the weekly row even when the
       // summary never named that window (free tier).
-      const weeklyOnlyRow = familyQuota.resetTime === undefined && looksLikeWeeklyWindow(resetTime, now)
+      const weeklyByDistance =
+        looksLikeWeeklyWindow(resetTime, now) &&
+        !sameQuotaWindow(resetTime, familyQuota.resetTime)
       const modelIsWeekly =
         weeklyOnlyArgon ||
-        weeklyOnlyRow ||
+        weeklyByDistance ||
         (sameQuotaWindow(resetTime, familyQuota.weeklyResetTime) &&
           !sameQuotaWindow(resetTime, familyQuota.resetTime))
       if (modelIsWeekly) {
@@ -474,8 +494,9 @@ export function buildFamilyQuotas(params: {
   modelsCatalog: Record<string, DiscoveredModelEntry>
   prevQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>>
   now: number
+  force?: boolean
 }): FamilyQuotaAggregate {
-  const { summary, modelsCatalog, prevQuotas, now } = params
+  const { summary, modelsCatalog, prevQuotas, now, force = false } = params
   const familyQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {}
   const stale5hFamilies = new Set<ModelFamily>()
 
@@ -494,6 +515,7 @@ export function buildFamilyQuotas(params: {
       summaryAuthoritative: summaryGroups.length > 0,
       familyQuotas,
       stale5hFamilies,
+      force,
     })
     for (const [famKey, list] of Object.entries(familyModels)) {
       const fam = famKey as ModelFamily

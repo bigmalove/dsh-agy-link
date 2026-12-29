@@ -222,7 +222,8 @@ export class QuotaService {
     }
   }
 
-  private readCliUsageDetail(account: ManagedAccount) {
+  private readCliUsageDetail(account: ManagedAccount, force = false) {
+    if (force) this.cliUsageSkipUntil.delete(account.id)
     return probeCliUsageWithGate({ ...this.cliGateBase(account), skipUntil: this.cliUsageSkipUntil })
   }
 
@@ -479,7 +480,7 @@ export class QuotaService {
     const runPromise = (async () => {
       if (force) this.addRefreshing(account.id)
       try {
-        return await this.runQuotaPipeline(account, force)
+        return await this.runQuotaPipeline(this.pool.getAccount(account.id) ?? account, force)
       } finally {
         if (force) this.removeRefreshing(account.id)
         this.activeSummarySinks.delete(account.id)
@@ -515,7 +516,7 @@ export class QuotaService {
       pool: this.pool,
       shouldUseCli: () => this.cliDeps.viaCli?.() !== false,
       readCliUsageFamilies: async (a) => {
-        const detail = await this.readCliUsageDetail(a)
+        const detail = await this.readCliUsageDetail(a, force)
         if (!detail) return null
         cliGroups = detail.groups
         cliAuthoritative = detail.authoritative

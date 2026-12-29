@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QuotaService } from '../../../src/host/quota.ts'
 import { credentialSlotMutex } from '../../../src/host/credential-slot.ts'
+import { refreshAccountQuotaPipeline, type QuotaRefreshDeps } from '../../../src/features/quota/refresh.ts'
 import { makeTempPool, writeAccountToken } from './quota-fixtures.ts'
 
 test('REGRESSION: isolated pool accounts never consult the CLI nor pay a keystore read', async () => {
@@ -234,4 +235,68 @@ test("cliSlotHoldsAccount refuses a slot that belongs to a sibling isolated acco
     cliSlotHoldsAccount(a: unknown): Promise<boolean>
   }
   assert.equal(await svc.cliSlotHoldsAccount(primary), false)
+})
+
+test('CLI refresh bypasses keepDrainedWindows on force=true and recovers expired windows on force=false', async () => {
+  const { pool } = makeTempPool('agy-quota-cli-recover-')
+  const primary = pool.getAccounts().find((a) => a.systemHome)!
+  const now = Date.now()
+  const activeWeek = new Date(now + 3 * 24 * 3600_000).toISOString()
+  const expiredWeek = new Date(now - 60_000).toISOString()
+
+  const makeDeps = (weeklyFraction: number, weeklyResetTime: string): QuotaRefreshDeps => ({
+    pool,
+    shouldUseCli: () => true,
+    readCliUsageFamilies: async () => ({
+      google: { weeklyFraction, weeklyResetTime, updatedAt: now },
+    }),
+    getValidAccessToken: async () => null,
+    proxyFor: () => undefined,
+    fetchUserInfo: async () => null,
+    fetchQuotaSummary: async () => null,
+    fetchAvailableModels: async () => null,
+    fetchUserQuota: async () => null,
+    getTokenFilePath: () => '',
+    detectEmailFromLogs: () => undefined,
+    readPrimaryCredential: () => null,
+    writePrimaryCredential: () => false,
+    credentialFingerprint: () => null,
+  })
+
+  // Active window: background poll (force=false) still guards against stale higher print.
+  pool.updateAccountQuotas(primary.id, {
+    google: { weeklyFraction: 0.61, weeklyResetTime: activeWeek, updatedAt: now - 60_000 },
+  })
+  const bgActive = await refreshAccountQuotaPipeline(makeDeps(1, activeWeek), pool.getAccount(primary.id)!, false)
+  assert.equal(bgActive?.google?.weeklyFraction, 0.61)
+  assert.equal(pool.getAccount(primary.id)!.quotas.google?.weeklyFraction, 0.61)
+
+  // Active window: manual sync (force=true) accepts recovery even if resetTime is unchanged.
+  const forced = await refreshAccountQuotaPipeline(makeDeps(1, activeWeek), pool.getAccount(primary.id)!, true)
+  assert.equal(forced?.google?.weeklyFraction, 1)
+  assert.equal(pool.getAccount(primary.id)!.quotas.google?.weeklyFraction, 1)
+
+  // Expired window: background poll (force=false) accepts recovery even with same expired timestamp.
+  pool.updateAccountQuotas(primary.id, {
+    google: { weeklyFraction: 0.61, weeklyResetTime: expiredWeek, updatedAt: now - 60_000 },
+  })
+  const bgExpired = await refreshAccountQuotaPipeline(makeDeps(1, expiredWeek), pool.getAccount(primary.id)!, false)
+  assert.equal(bgExpired?.google?.weeklyFraction, 1)
+  assert.equal(pool.getAccount(primary.id)!.quotas.google?.weeklyFraction, 1)
+})
+
+test('QuotaService.refreshAccountQuota(force=true) clears cliUsageSkipUntil backoff', async () => {
+  const { pool } = makeTempPool('agy-quota-cli-skipclear-')
+  const primary = pool.getAccounts().find((a) => a.systemHome)!
+  const svc = new QuotaService(pool, () => '', () => '1.6.1', { bin: () => 'agy' })
+  const skipUntil = (svc as unknown as { cliUsageSkipUntil: Map<string, number> }).cliUsageSkipUntil
+  skipUntil.set(primary.id, Date.now() + 60_000)
+
+  const readDetail = (svc as unknown as { readCliUsageDetail: (a: unknown, force?: boolean) => Promise<unknown> }).readCliUsageDetail.bind(svc)
+  // Force clears the backoff before entering probeCliUsageWithGate (which fails fast without a real slot token in test).
+  Object.assign(svc, { cliSlotHoldsAccount: async () => false })
+  await readDetail(primary, false)
+  assert.equal(skipUntil.has(primary.id), true, 'non-force read preserves backoff')
+  await readDetail(primary, true)
+  assert.equal(skipUntil.has(primary.id), false, 'force read clears cliUsageSkipUntil backoff')
 })

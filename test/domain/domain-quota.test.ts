@@ -189,11 +189,12 @@ test('a Claude-only 3P summary group does not synthesize a phantom openai bucket
 
 const WINDOW_5H = '2026-12-09T04:35:27Z'
 const WINDOW_WEEK = '2026-12-12T21:51:19Z'
+const NOW_ACTIVE = Date.parse('2026-12-09T01:00:00Z')
 
 test('keepDrainedWindows keeps the lower fraction when the reset boundary is unchanged', () => {
   const prev = { google: { remainingFraction: 0.9, resetTime: WINDOW_5H, weeklyFraction: 0.09, weeklyResetTime: WINDOW_WEEK, updatedAt: 1 } }
   const incoming = { google: { remainingFraction: 0.98, resetTime: WINDOW_5H, weeklyFraction: 0.104, weeklyResetTime: WINDOW_WEEK, updatedAt: 2 } }
-  const out = keepDrainedWindows(prev, incoming)
+  const out = keepDrainedWindows(prev, incoming, NOW_ACTIVE)
   assert.equal(out.google?.remainingFraction, 0.9)
   assert.equal(out.google?.weeklyFraction, 0.09)
   assert.equal(out.google?.updatedAt, 2, 'the freshness stamp is still accepted')
@@ -202,7 +203,7 @@ test('keepDrainedWindows keeps the lower fraction when the reset boundary is unc
 test('keepDrainedWindows accepts a higher fraction for a new window', () => {
   const prev = { google: { remainingFraction: 0.9, resetTime: WINDOW_5H, weeklyFraction: 0.09, weeklyResetTime: WINDOW_WEEK } }
   const incoming = { google: { remainingFraction: 0.98, resetTime: '2026-12-09T09:35:27Z', weeklyFraction: 0.104, weeklyResetTime: '2026-12-19T21:51:19Z' } }
-  const out = keepDrainedWindows(prev, incoming)
+  const out = keepDrainedWindows(prev, incoming, NOW_ACTIVE)
   assert.equal(out.google?.remainingFraction, 0.98)
   assert.equal(out.google?.weeklyFraction, 0.104)
 })
@@ -210,13 +211,76 @@ test('keepDrainedWindows accepts a higher fraction for a new window', () => {
 test('keepDrainedWindows always accepts a lower fraction', () => {
   const prev = { google: { remainingFraction: 0.9, resetTime: WINDOW_5H, weeklyFraction: 0.09, weeklyResetTime: WINDOW_WEEK } }
   const incoming = { google: { remainingFraction: 0.5, resetTime: WINDOW_5H, weeklyFraction: 0.04, weeklyResetTime: WINDOW_WEEK } }
-  const out = keepDrainedWindows(prev, incoming)
+  const out = keepDrainedWindows(prev, incoming, NOW_ACTIVE)
   assert.equal(out.google?.remainingFraction, 0.5)
   assert.equal(out.google?.weeklyFraction, 0.04)
 })
 
 test('keepDrainedWindows passes through a family with no prior row', () => {
   const incoming = { argon: { remainingFraction: 0.7, resetTime: WINDOW_5H, weeklyFraction: 0.3, weeklyResetTime: WINDOW_WEEK } }
-  const out = keepDrainedWindows(undefined, incoming)
+  const out = keepDrainedWindows(undefined, incoming, NOW_ACTIVE)
   assert.deepEqual(out.argon, incoming.argon)
+})
+
+test('keepDrainedWindows accepts recovery when the reset boundary has already passed', () => {
+  const nowExpired = Date.parse('2026-12-13T00:00:00Z')
+  const prev = { google: { remainingFraction: 0.61, resetTime: WINDOW_5H, weeklyFraction: 0.61, weeklyResetTime: WINDOW_WEEK, updatedAt: 1 } }
+  const incoming = { google: { remainingFraction: 1, resetTime: WINDOW_5H, weeklyFraction: 1, weeklyResetTime: WINDOW_WEEK, updatedAt: 2 } }
+  const out = keepDrainedWindows(prev, incoming, nowExpired)
+  assert.equal(out.google?.remainingFraction, 1, 'expired 5h boundary must not stay stuck at 0.61')
+  assert.equal(out.google?.weeklyFraction, 1, 'expired weekly boundary must not stay stuck at 0.61')
+  assert.equal(out.google?.updatedAt, 2)
+})
+
+test('keepDrainedWindows does not invent missing fractions from prev', () => {
+  const prev = { google: { remainingFraction: 0.61, resetTime: WINDOW_5H, weeklyFraction: 0.61, weeklyResetTime: WINDOW_WEEK } }
+  const incoming = { google: { resetTime: WINDOW_5H, weeklyResetTime: WINDOW_WEEK } }
+  const out = keepDrainedWindows(prev, incoming, NOW_ACTIVE)
+  assert.equal(out.google?.remainingFraction, undefined)
+  assert.equal(out.google?.weeklyFraction, undefined)
+})
+
+test('buildFamilyQuotas fallback allows weekly recovery on force=true without mutating prevQuotas', () => {
+  const futureWeek = new Date(NOW_ACTIVE + 3 * 24 * 3600_000).toISOString()
+  const prevGoogle = { remainingFraction: 0.9, resetTime: WINDOW_5H, weeklyFraction: 0.61, weeklyResetTime: futureWeek, updatedAt: 1 }
+  const prevQuotas = { google: prevGoogle }
+  const modelsCatalog = { 'gemini-4-neon': { quotaInfo: { remainingFraction: 1, resetTime: futureWeek } } }
+
+  const bg = buildFamilyQuotas({ summary: null, modelsCatalog, prevQuotas, now: NOW_ACTIVE, force: false })
+  assert.equal(bg.familyQuotas.google?.weeklyFraction, 0.61, 'background poll keeps lower weekly value inside an active window')
+
+  const forced = buildFamilyQuotas({ summary: null, modelsCatalog, prevQuotas, now: NOW_ACTIVE, force: true })
+  assert.equal(forced.familyQuotas.google?.weeklyFraction, 1, 'manual force sync accepts weekly recovery in the same active window')
+
+  const partialCatalog = {
+    'gemini-4-neon': { quotaInfo: { remainingFraction: 0.8, resetTime: WINDOW_5H } },
+    'gemini-4-carbon': { quotaInfo: { remainingFraction: 0.5, resetTime: WINDOW_5H } },
+  }
+  const fallback = buildFamilyQuotas({ summary: null, modelsCatalog: partialCatalog, prevQuotas, now: NOW_ACTIVE })
+  assert.equal(fallback.familyQuotas.google?.remainingFraction, 0.5)
+  assert.equal(prevGoogle.remainingFraction, 0.9, 'prevQuotas must not be mutated in place')
+})
+
+test('buildFamilyQuotas routes >6h model readings to weekly row even when summary has 5h resetTime without weeklyResetTime', () => {
+  const futureWeek = new Date(NOW_ACTIVE + 3 * 24 * 3600_000).toISOString()
+  const out = buildFamilyQuotas({
+    summary: {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95, resetTime: WINDOW_5H },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 1 },
+          ],
+        },
+      ],
+    },
+    modelsCatalog: { 'gemini-4-neon': { quotaInfo: { remainingFraction: 0.61, resetTime: futureWeek } } },
+    prevQuotas: {},
+    now: NOW_ACTIVE,
+  })
+  assert.equal(out.familyQuotas.google?.remainingFraction, 0.95, '5h row must not absorb a >6h weekly reading')
+  assert.equal(out.familyQuotas.google?.resetTime, WINDOW_5H)
+  assert.equal(out.familyQuotas.google?.weeklyFraction, 0.61)
+  assert.equal(out.familyQuotas.google?.weeklyResetTime, futureWeek)
 })

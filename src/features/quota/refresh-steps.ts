@@ -305,6 +305,7 @@ export async function tryRefreshViaCli(
   account: ManagedAccount,
   email: string | undefined,
   force: boolean,
+  now = Date.now(),
 ): Promise<{ handled: boolean; quotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> | null }> {
   const cliFamilies = await deps.readCliUsageFamilies(account)
   if (cliFamilies === null || Object.keys(cliFamilies).length === 0) {
@@ -344,8 +345,10 @@ export async function tryRefreshViaCli(
     deps.pool.clearQuotaUnavailable(account.id)
   })
   await reconcileCliPlanTier(deps, account, cliFamilies, cliGroups, cliComplete, force)
-  deps.pool.updateAccountQuotas(account.id, keepDrainedWindows(account.quotas, cliFamilies), email)
-  return { handled: true, quotas: cliFamilies }
+  const latestAccount = deps.pool.getAccounts().find((a) => a.id === account.id) ?? account
+  const nextQuotas = force ? cliFamilies : keepDrainedWindows(latestAccount.quotas, cliFamilies, now)
+  deps.pool.updateAccountQuotas(account.id, nextQuotas, email)
+  return { handled: true, quotas: nextQuotas }
 }
 
 /** Update quotaUnavailable & authRequired markers from the REST summary outcome. */
