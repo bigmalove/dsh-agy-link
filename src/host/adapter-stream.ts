@@ -12,6 +12,7 @@ import type { CallContext } from '../provider/call-context.ts'
 import type { FailoverBudget } from '../provider/failover-budget.ts'
 import type { StatusNoticeBlock } from '../provider/notices.ts'
 import type { PromptPlan } from '../provider/prompt.ts'
+import { sourceKindRulesOf } from '../common/source-kinds.ts'
 import { promptBudgetBytes } from '../provider/prompt-budget.ts'
 import { bindingWatermarks } from '../provider/prompt-binding.ts'
 import {
@@ -219,7 +220,8 @@ export async function* acquireSessionOwnership(opts: {
   const liveRun = opts.activeRuns.get(opts.sessionKey)
   const runLive = liveRun !== undefined && !liveRun.isSettled && !liveRun.isAbortRequested
   const identity = promptIdentity(prompt)
-  const lifecycleHop = !hasNewHumanTask(opts.messages)
+  const sourceRules = sourceKindRulesOf(opts.cfg)
+  const lifecycleHop = !hasNewHumanTask(opts.messages, sourceRules)
   const samePrompt = prevPrompt !== undefined && (prevPrompt.prompt === identity || lifecycleHop)
   if (runLive && samePrompt && liveRun.hasHostHandoff) {
     // A host-tool handoff (DSHT `submit_story`) ENDS the agy turn by design:

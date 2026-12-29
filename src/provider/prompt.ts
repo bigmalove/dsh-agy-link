@@ -1,3 +1,4 @@
+import { sourceKindRulesOf, type SourceKindRules } from '../common/source-kinds.ts'
 import { projectStepTools } from '../common/bridge-tools.ts'
 import { buildForcedToolChoiceHint, needsHostToolProtocol } from '../common/host-tool-handoff.ts'
 import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
@@ -116,13 +117,10 @@ type DigestMode = 'none' | 'first' | 'foreign'
 type EffectiveOverflowMode = 'default' | 'inline' | 'archive' | 'chunked'
 
 function resolveOverflowMode(options: AgyGenerateOptions, cfg: PluginConfig): EffectiveOverflowMode {
-  if (cfg.overflowContextMode === 'chunked' || cfg.overflowContextMode === 'archive' || cfg.overflowContextMode === 'inline') {
-    return cfg.overflowContextMode
-  }
-  if (options.agyOverflowContextMode === 'chunked' || options.agyOverflowContextMode === 'archive' || options.agyOverflowContextMode === 'inline') {
-    return options.agyOverflowContextMode
-  }
-  return options.agyInlineContextOnly === true ? 'inline' : 'default'
+  const c = cfg.overflowContextMode
+  if (c === 'chunked' || c === 'archive' || c === 'inline') return c
+  const o = options.agyOverflowContextMode
+  return o === 'chunked' || o === 'archive' || o === 'inline' ? o : (options.agyInlineContextOnly === true ? 'inline' : 'default')
 }
 
 function prepareRoutingAndSystem(
@@ -149,12 +147,9 @@ function prepareRoutingAndSystem(
   const nativeSkillNames = skillCatalog && !ctx.neutralAuxWorkspace ? discoverAgyNativeSkillNames([ctx.workspaceRoot]) : undefined
   const makeDelta = (previous?: SessionBinding) => systemDelta(forward ? options.system : '', options.messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog, nativeSkillNames)
   const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
-  // agy 1.6.1 does not reload the session/new append from disk. Reapply
-  // the same static prefix on resume without copying it into the user turn.
   const acpSlot = !input.cli && (options.agyTransport ?? cfg.transport) === 'acp' && cfg.stripAgySystemPrompt
   const restoring = Boolean(bindingForDelta?.replayStoryTail)
-  const append = acpSlot && delta && (!bindingForDelta || restoring)
-    ? (restoring && !delta.system ? makeDelta().system : delta.system) : undefined
+  const append = acpSlot && delta && (!bindingForDelta || restoring) ? (restoring && !delta.system ? makeDelta().system : delta.system) : undefined
   const systemPromptAppend = append?.trim() ? append : undefined
   if (systemPromptAppend && delta) delta.system = ''
   const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
@@ -189,7 +184,8 @@ async function prefixBinding(bound: SessionBinding | undefined, sessionKey: stri
 export async function buildPromptPlan(input: PromptPlanInput, freshConversation = false): Promise<PromptPlan> {
   const { options, cfg, ctx, policy, account, activeModel, deps } = input
   const { isAux, isTranslateSession, translateSession, sessionKey, isImage, workspaceRoot, neutralAuxWorkspace } = ctx
-  const lastAssistantIdx = lastHistoryIndex(options.messages)
+  const sourceRules = sourceKindRulesOf(cfg)
+  const lastAssistantIdx = lastHistoryIndex(options.messages, sourceRules)
   const lineage = typeof options.agySessionLineage === 'string' ? options.agySessionLineage.trim() : ''
   const bindingKey = isTranslateSession && sessionKey !== '' ? `${sessionKey}#tsl`
     : !isTranslateSession && lineage !== '' && sessionKey !== '' ? lineageBindingKey(sessionKey, lineage) : sessionKey
@@ -220,7 +216,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   const branch = buildBranchPrompt({
     options, cfg, ctx, translateSession, isTranslateSession, isImage, binding, lastAssistantIdx, messages,
   })
-  const catalogTail = trailingUser.some(isSkillCatalog) && trailingUser.every(isSyntheticHarnessMessage)
+  const catalogTail = trailingUser.some(isSkillCatalog) && trailingUser.every((m) => isSyntheticHarnessMessage(m, sourceRules))
   if (catalogTail && !isImage && !isAux && deps.getActiveRun(sessionKey)?.isSettled !== false) {
     throw new LlmError('request carries no user text or images to forward to agy', Err.AGY_ERROR)
   }
@@ -268,11 +264,8 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     const prefixExpired = Boolean(bindingForDelta?.prefixFilesExpireAt && bindingForDelta.prefixFilesExpireAt <= Date.now())
     delta.nextPrefixFilesExpireAt = prefixExpired ? undefined : bindingForDelta?.prefixFilesExpireAt
     const refreshDelta = prefixExpired ? makeDelta() : undefined
-    const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages) : undefined
-    const delivered = await deliverSystemPrompt(
-      delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta,
-      inlineSystemDelivery,
-    )
+    const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages, sourceRules) : undefined
+    const delivered = await deliverSystemPrompt(delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest, refreshDelta, inlineSystemDelivery)
     prompt = delivered.prompt
     delta.nextSnapshotHashes = delivered.nextSnapshotHashes
     delta.nextPrefixFilesExpireAt = delivered.expiresAt
@@ -354,7 +347,7 @@ function buildBranchPrompt(input: BranchPromptInput): { prompt: string; digest: 
 
   const seed = binding === undefined || (binding.replayStoryTail && !binding.story?.turns.length)
   return {
-    prompt: buildChatPromptText({ binding, lastAssistantIdx, messages, isAux: ctx.isAux }),
+    prompt: buildChatPromptText({ binding, lastAssistantIdx, messages, isAux: ctx.isAux, sourceRules: sourceKindRulesOf(cfg) }),
     digest: seed ? (lastAssistantIdx >= 0 ? 'first' : 'none') : 'foreign',
   }
 }
@@ -364,6 +357,7 @@ interface ChatPromptInput {
   lastAssistantIdx: number
   messages: readonly Message[]
   isAux: boolean
+  sourceRules?: SourceKindRules
 }
 
 /**
@@ -378,7 +372,7 @@ interface ChatPromptInput {
  * watermark so an aborted/interrupted prior message is not dragged in.
  */
 function buildChatPromptText(input: ChatPromptInput): string {
-  const { binding, lastAssistantIdx, messages, isAux } = input
+  const { binding, lastAssistantIdx, messages, isAux, sourceRules } = input
   const trailingStart = binding !== undefined
     ? Math.max(Math.min(binding.lastMessageCount, messages.length), lastAssistantIdx + 1)
     : lastAssistantIdx + 1
@@ -386,7 +380,7 @@ function buildChatPromptText(input: ChatPromptInput): string {
   const effectiveTrailingUser = messages.slice(trailingStart).filter((m) => {
     const role = (m as { role?: string }).role
     if (role !== 'user' && role !== 'tool') return false
-    if (isSyntheticHarnessMessage(m)) return false
+    if (isSyntheticHarnessMessage(m, sourceRules)) return false
     return true
   })
 
@@ -396,10 +390,10 @@ function buildChatPromptText(input: ChatPromptInput): string {
   // `trailingStart` (separated by mid-turn tool steps or an interim watermark,
   // and NOT stopped/interrupted), keep all of them together so steering never
   // drops earlier questions in the turn while leaving aux/linear prompts intact.
-  const turnTexts = !isAux && binding?.interrupted !== true && hasTurnHumanBefore(messages, trailingStart)
-    ? currentTurnHumanMessages(messages, 0).map(textOf).filter((t) => t.trim() !== '')
+  const turnTexts = !isAux && binding?.interrupted !== true && hasTurnHumanBefore(messages, trailingStart, sourceRules)
+    ? currentTurnHumanMessages(messages, 0, sourceRules).map(textOf).filter((t) => t.trim() !== '')
     : []
-  const latestTask = latestUserTaskText(messages) || latestUserMessageAny(messages)
+  const latestTask = latestUserTaskText(messages, sourceRules) || latestUserMessageAny(messages)
   const taskText = turnTexts.length >= 2
     ? formatMultiMessageTurnTask(turnTexts)
     : latestTask
@@ -447,9 +441,13 @@ function buildChatPromptText(input: ChatPromptInput): string {
   return prompt
 }
 
-function hasTurnHumanBefore(messages: readonly Message[], trailingStart: number): boolean {
+function hasTurnHumanBefore(
+  messages: readonly Message[],
+  trailingStart: number,
+  rules?: SourceKindRules,
+): boolean {
   if (trailingStart <= 0) return false
-  const turnMsgs = currentTurnHumanMessages(messages, 0)
+  const turnMsgs = currentTurnHumanMessages(messages, 0, rules)
   if (turnMsgs.length < 2) return false
   const firstIdx = messages.indexOf(turnMsgs[0]!)
   return firstIdx >= 0 && firstIdx < trailingStart
@@ -547,10 +545,12 @@ async function applyContextDigest(input: DigestInput): Promise<{
         })
       : { attachmentsByMessage: new Map(), stagedDir: null, stagedIds: [] }
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
+    const sourceRules = sourceKindRulesOf(cfg)
     const digest = buildDigest(messages.slice(0, lastAssistantIdx + 1), 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
       ...digestLineCaps(cfg, overflowMode),
       includeTaskLine: false,
+      ...(sourceRules ? { sourceRules } : {}),
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
     const res = await deliverHistoryDigest(digest, prompt, input)
@@ -582,10 +582,12 @@ async function applyContextDigest(input: DigestInput): Promise<{
       : { attachmentsByMessage: new Map(), stagedDir: null, stagedIds: [] }
     if (hist.stagedDir !== null && !stagedDirs.includes(hist.stagedDir)) stagedDirs.push(hist.stagedDir)
     stagedIds = hist.stagedIds
+    const sourceRules = sourceKindRulesOf(cfg)
     const foreignDigest = buildDigest(span, 0, cfg.contextTransferMaxChars, {
       maxBytes: cfg.contextTransferFileMaxBytes,
       ...digestLineCaps(cfg, overflowMode),
       includeTaskLine: false,
+      ...(sourceRules ? { sourceRules } : {}),
       ...(hist.attachmentsByMessage.size > 0 ? { attachmentsByMessage: hist.attachmentsByMessage } : {}),
     })
     const res = await deliverHistoryDigest(foreignDigest, out, input)
